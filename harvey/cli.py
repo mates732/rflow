@@ -12,7 +12,7 @@ def _find_sellbird():
     until ``pip install -e .`` runs again. It sits next to this package in
     the same checkout, so point Python at the checkout."""
     try:
-        import sellbird  # noqa: F401
+        import sellbird  # noqa: F401 — the import tests editable-install availability
     except ModuleNotFoundError:
         checkout = Path(__file__).resolve().parent.parent
         if (checkout / "sellbird" / "__init__.py").is_file():

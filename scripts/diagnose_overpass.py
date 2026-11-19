@@ -58,7 +58,7 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sellbird.collectors.discover import OpenStreetMap  # noqa: E402
+from sellbird.collectors.discover import OpenStreetMap
 
 # The smallest valid Overpass query there is: one node, by id, no area filter.
 QUERY = "[out:json][timeout:10];node(1);out;"

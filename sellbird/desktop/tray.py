@@ -1,17 +1,16 @@
-"""The menu-bar (macOS) and tray (Windows) icon: start, stop and open Sellbird.
+"""The menu-bar (macOS) and tray (Windows) icon for the R Flow dashboard.
 
 The tray is a client of the dashboard, never a second one. It finds the
 dashboard the way the MCP server does (data/dashboard.json, then
 /api/instance must answer with the same id), and starts `sellbird dashboard`
 as a detached process when there is none, so closing the tray leaves it
-running. Everything else goes through the dashboard's own routes with the
-user's token: starting and stopping the loop, pausing and resuming sending.
+running. Sending pause and resume use the dashboard's existing kill switch.
 
 The unlock link carries the dashboard token in its #fragment. It goes to the
 OS browser opener only; this module never prints or logs it.
 
 pystray and Pillow are imported inside functions: they're installed on macOS
-and Windows only, and Linux runs Sellbird without a tray.
+and Windows only, and Linux runs the dashboard without a tray.
 """
 
 from __future__ import annotations
@@ -23,9 +22,10 @@ import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Literal
 
 import httpx
 
@@ -54,8 +54,8 @@ class TrayUnavailable(Exception):
 @dataclass(frozen=True)
 class TrayStatus:
     dashboard: Literal["running", "stopped", "starting"]
-    loop: Literal["running", "stopped", "unknown"]
     sending_paused: str = ""
+    pause_all: bool = False
     error: str = ""
 
 
@@ -186,14 +186,19 @@ class TrayController:
         return r.status_code, body if isinstance(body, dict) else {}
 
     def status(self) -> TrayStatus:
-        code, loop = self._call("GET", "/api/sellbird/status")
+        code, system = self._call("GET", "/api/system/status")
         if code == 0:
             starting = self._clock() < self._starting_until
-            return TrayStatus("starting" if starting else "stopped", "unknown")
+            return TrayStatus("starting" if starting else "stopped")
         if code in (401, 403):
-            return TrayStatus("running", "unknown", error=SIGNED_OUT)
-        return TrayStatus("running", "running" if loop.get("running") else "stopped",
-                          sending_paused=loop.get("sending_paused") or "")
+            return TrayStatus("running", error=SIGNED_OUT)
+        if code != 200:
+            return TrayStatus("running", error=UNREACHABLE)
+        return TrayStatus(
+            "running",
+            sending_paused=system.get("sending", {}).get("reason") or "",
+            pause_all=bool(system.get("pause_all", {}).get("paused")),
+        )
 
     def start_dashboard(self) -> str:
         """Start the dashboard unless one is up, and wait a little for it."""
@@ -213,12 +218,6 @@ class TrayController:
         if code == 200 and body.get("success", True) is not False:
             return done
         return body.get("message") or UNREACHABLE
-
-    def start_loop(self) -> str:
-        return self._post("/api/sellbird/start", "Sellbird started.")
-
-    def stop_loop(self) -> str:
-        return self._post("/api/sellbird/stop", "Sellbird stopped.")
 
     def pause_sending(self) -> str:
         return self._post("/api/sending/pause", "Sending is paused.")
@@ -245,25 +244,21 @@ def state_label(status: TrayStatus) -> str:
         return "not running"
     if status.error:
         return "signed out"
-    if status.loop != "running":
-        return "stopped"
+    if status.pause_all:
+        return "running, Pause All active"
     return "running, sending paused" if status.sending_paused else "running"
 
 
 def icon_state(status: TrayStatus) -> str:
-    if status.dashboard != "running" or status.loop != "running":
-        return "stopped" if status.dashboard != "running" else "paused"
-    return "paused" if status.sending_paused else "running"
+    if status.dashboard != "running":
+        return "stopped"
+    return "paused" if status.sending_paused or status.pause_all else "running"
 
 
 def menu_items(status: TrayStatus, autostart_on: bool) -> list[MenuRow]:
     up = status.dashboard == "running" and not status.error
-    rows = [MenuRow(f"Sellbird: {state_label(status)}", None, False),
+    rows = [MenuRow(f"R Flow: {state_label(status)}", None, False),
             MenuRow("Open dashboard", "open", status.dashboard == "running")]
-    if status.loop == "running":
-        rows.append(MenuRow("Stop Sellbird", "stop_loop", up))
-    else:
-        rows.append(MenuRow("Start Sellbird", "start_loop", up))
     if status.sending_paused:
         rows.append(MenuRow("Resume sending", "resume_sending", up))
     else:
@@ -271,7 +266,7 @@ def menu_items(status: TrayStatus, autostart_on: bool) -> list[MenuRow]:
     if status.dashboard == "stopped":
         rows.append(MenuRow("Start the dashboard", "start_dashboard", True))
     rows.append(MenuRow("Start at login", "toggle_autostart", True, checked=autostart_on))
-    rows.append(MenuRow("Quit (Sellbird keeps running)" if up else "Quit", "quit", True))
+    rows.append(MenuRow("Quit (R Flow keeps running)" if up else "Quit", "quit", True))
     return rows
 
 
@@ -301,7 +296,7 @@ def bird_points(width: float, height: float, x0: float = 0, y0: float = 0,
             i += 1
             if cmd == "Z":
                 continue
-        nums = lambda n: [float(t) for t in tokens[i:i + n]]  # noqa: E731
+        nums = lambda n, start=i: [float(t) for t in tokens[start:start + n]]
         if cmd in "ML":
             cur = tuple(nums(2))
             pts.append(cur)
@@ -327,7 +322,7 @@ def _dark_bar() -> bool:
         return True
     try:
         out = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
-                             capture_output=True, text=True, timeout=2).stdout
+                             capture_output=True, text=True, timeout=2, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return False
     return out.strip().lower() == "dark"
@@ -409,7 +404,7 @@ def _autostart_on() -> bool:
     from sellbird.desktop import login_item
     try:
         state = login_item.status()
-    except Exception as e:  # an unreadable item shows as off
+    except (ValueError, TypeError, OSError) as e:  # an unreadable item shows as off
         logger.debug("Start at login unreadable: %s", e)
         return False
     return bool(state["installed"] and state["ours"])
@@ -431,7 +426,7 @@ def main_thread_scheduler(platform: str = sys.platform) -> Callable[[Callable[[]
     return lambda fn: fn()
 
 
-_ACTIONS = ("start_loop", "stop_loop", "pause_sending", "resume_sending", "start_dashboard")
+_ACTIONS = ("pause_sending", "resume_sending", "start_dashboard")
 
 
 class TrayApp:
@@ -447,7 +442,7 @@ class TrayApp:
         self._autostart = autostart if autostart is not None else (lambda: _autostart_on())
         self._spawn = spawn
         self._ui = ui if ui is not None else main_thread_scheduler()
-        self.status = TrayStatus("stopped", "unknown")
+        self.status = TrayStatus("stopped")
         self.autostart_on = False
         self.icon = None
         self._drawn: tuple[str, bool] | None = None
@@ -475,8 +470,8 @@ class TrayApp:
         def show():
             if self.icon is not None:
                 try:
-                    self.icon.notify(message, "Sellbird")
-                except Exception:
+                    self.icon.notify(message, "R Flow")
+                except (ValueError, TypeError, OSError):
                     logger.debug("Notification not shown")
         self._ui(show)
 
@@ -529,7 +524,7 @@ class TrayApp:
             port = self.controller.port
             li.install(port=port if port not in (None, DEFAULT_PORT) else None)
             return "Start at login is on.", True
-        except Exception as e:  # the menu stays up
+        except (ValueError, TypeError, OSError) as e:  # the menu stays up
             return str(e) or "Start at login didn't change.", False
 
 
@@ -538,7 +533,7 @@ def _hide_dock_icon() -> None:
     try:
         from AppKit import NSApplication
         NSApplication.sharedApplication().setActivationPolicy_(1)
-    except Exception:
+    except (ValueError, TypeError, OSError):
         logger.debug("Could not hide the Dock icon")
 
 
@@ -557,12 +552,12 @@ def run_tray(data_dir: Path, port: int | None = None, *,
     except ImportError:
         raise TrayUnavailable(
             "The menu-bar icon runs on macOS and Windows. On Linux, run "
-            "`sellbird dashboard` and `sellbird run` in a terminal or as services.") from None
+            "`sellbird dashboard` in a terminal or as a service.") from None
 
-    from sellbird.pidfile import hold_loop_lock, release_loop_lock
+    from sellbird.pidfile import hold_process_lock, release_process_lock
 
     data_dir = Path(data_dir)
-    lock = hold_loop_lock(data_dir / TRAY_LOCK)
+    lock = hold_process_lock(data_dir / TRAY_LOCK)
     if lock is None:
         logger.debug("Another tray is running for this folder.")
         return
@@ -579,7 +574,7 @@ def run_tray(data_dir: Path, port: int | None = None, *,
             while not stop.wait(refresh_every):
                 try:
                     app.refresh()
-                except Exception as e:  # keep the menu alive
+                except (ValueError, TypeError, OSError) as e:  # keep the menu alive
                     logger.debug("Refresh failed: %s", type(e).__name__)
 
         def setup(icon):
@@ -590,7 +585,7 @@ def run_tray(data_dir: Path, port: int | None = None, *,
             if refresh_every:
                 threading.Thread(target=refresher, daemon=True).start()
 
-        icon = pystray.Icon("sellbird", icon=make_icon("stopped"), title="Sellbird",
+        icon = pystray.Icon("rflow", icon=make_icon("stopped"), title="R Flow",
                             menu=pystray.Menu(app.menu_items))
         _sharp_on_retina(icon)
         app.icon = icon
@@ -599,4 +594,4 @@ def run_tray(data_dir: Path, port: int | None = None, *,
         finally:
             stop.set()
     finally:
-        release_loop_lock(lock)
+        release_process_lock(lock)

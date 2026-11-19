@@ -1,0 +1,14 @@
+[Unit]
+Description=Initialize the encrypted R FLOW Restic repository once
+
+[Service]
+Type=oneshot
+User=rflowbackup
+Group=rflowbackup
+UMask=0077
+EnvironmentFile=/etc/rflow/backup.env
+ExecStart=/usr/bin/restic init
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict

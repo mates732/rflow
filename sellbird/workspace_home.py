@@ -9,11 +9,12 @@ patch those globals keep working.
 """
 
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Literal
 
 Mode = Literal["self_hosted", "hosted"]
 

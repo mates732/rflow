@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from sellbird.fit import company_fit
+from sellbird.fit import company_fit, company_fit_explanation
 
 
 def config(dnc=()):
@@ -93,3 +93,36 @@ def test_a_contact_on_the_do_not_contact_list_doesnt_count():
     jo = {**person(), "email": "jo@acme.example"}
     score, _ = company_fit(ACME, [jo], [], config(dnc=["jo@acme.example"]))
     assert score == 20
+
+
+def test_missing_verified_facts_are_unknown_not_negative():
+    explanation = company_fit_explanation(
+        ACME, [person()], [], [], config(), verified_facts=[],
+    )
+    suitability = explanation["dimensions"]["company_suitability"]
+    assert suitability["status"] == "unknown"
+    assert suitability["score"] is None
+    assert "company_suitability" in explanation["unassessed_dimensions"]
+
+
+def test_fit_explanation_references_verified_facts_and_separates_engagement():
+    explanation = company_fit_explanation(
+        ACME,
+        [{**person(), "id": "prospect-1", "status": "replied"}],
+        [{"id": "observation-1", "signal_code": "HIRING_ROLE",
+          "value_text": "Forklift Operator", "evidence_url": "https://acme.example/careers"}],
+        [{"id": "outbox-1", "status": "sent"}],
+        config(),
+        verified_facts=[{
+            "evidence_id": "fact-1", "fact_type": "industry",
+            "fact_value": "forging company", "verification_status": "verified",
+            "source_url": "https://acme.example/about",
+        }],
+    )
+    dimensions = explanation["dimensions"]
+    assert dimensions["company_suitability"]["score"] == 20
+    assert dimensions["company_suitability"]["evidence_ids"] == ["fact-1"]
+    assert dimensions["contact_quality"]["prospect_ids"] == ["prospect-1"]
+    assert dimensions["business_opportunity"]["observation_ids"] == ["observation-1"]
+    assert dimensions["engagement"]["status"] == "responded"
+    assert explanation["priority"] == "engaged"

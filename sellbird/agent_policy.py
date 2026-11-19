@@ -28,7 +28,6 @@ AGENT_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", r"/api/live-status"),
     ("GET", r"/api/setup-status"),
     ("GET", r"/api/sending-mode"),
-    ("GET", r"/api/sellbird/status"),
     ("GET", r"/api/runs"),
     ("GET", r"/api/campaigns"),
     ("GET", r"/api/companies"),

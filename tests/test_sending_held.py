@@ -8,7 +8,7 @@ recorded with why and since when, and Today and `sellbird status` say so.
 
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,7 +17,7 @@ import pytest_asyncio
 
 from sellbird.sending_mode import held_message
 from sellbird.state import SENDS_HELD_KEY, StateManager
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 @pytest_asyncio.fixture
@@ -68,7 +68,7 @@ async def test_a_hold_keeps_its_start_and_clears_when_sending_runs(state):
 
 @pytest.mark.asyncio
 async def test_a_hold_nobody_has_seen_for_half_a_day_is_not_shown(state):
-    old = (datetime.now(timezone.utc) - timedelta(hours=13)).replace(tzinfo=None).isoformat()
+    old = (datetime.now(UTC) - timedelta(hours=13)).replace(tzinfo=None).isoformat()
     await state.set_setting(SENDS_HELD_KEY, json.dumps({"since": old, "last_seen": old, "reason": "x"}))
     assert await state.current_sends_held() is None        # Sellbird stopped: no stale card
 
@@ -113,6 +113,7 @@ def test_today_shows_the_hold(client):
 
 def test_sellbird_status_shows_it(tmp_path, monkeypatch, capsys):
     import argparse
+
     import sellbird.state as state_mod
     from sellbird import cli
     db = tmp_path / "s.db"
@@ -138,7 +139,8 @@ def test_sellbird_status_shows_it(tmp_path, monkeypatch, capsys):
 ])
 async def test_gmail_says_which_sign_in_problem_it_is(monkeypatch, stored, status, body, expect):
     import httpx
-    import sellbird.integrations.gmail as gmail
+
+    from sellbird.integrations import gmail
     def respond(request):
         if status == "network":
             raise httpx.ConnectError("down")
@@ -165,7 +167,7 @@ def test_a_reply_that_couldnt_be_handled_is_worded_as_that():
 
 @pytest.mark.asyncio
 async def test_a_new_hold_after_a_stale_one_starts_now(state):
-    old = (datetime.now(timezone.utc) - timedelta(days=3)).replace(tzinfo=None).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=3)).replace(tzinfo=None).isoformat()
     await state.set_setting(SENDS_HELD_KEY, json.dumps({"since": old, "last_seen": old, "reason": "x"}))
     await state.note_sends_held("Gmail: not signed in")
     assert (await state.current_sends_held())["since"] > old

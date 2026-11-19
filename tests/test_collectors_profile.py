@@ -1,13 +1,18 @@
 """Tests for the free PROFILE collector and the observation model."""
 
 import os
-from contextlib import closing
 import tempfile
+from contextlib import closing
 
+import httpx
 import pytest
 import pytest_asyncio
 
-from sellbird.collectors.profile import ProfileCollector, title_looks_like_role, _strip_code
+from sellbird.collectors.profile import (
+    ProfileCollector,
+    _strip_code,
+    title_looks_like_role,
+)
 from sellbird.models.company import Company
 from sellbird.models.prospect import Prospect
 from sellbird.signals import SIGNAL_CATALOG, seed_signal_catalog
@@ -23,10 +28,26 @@ async def state():
 
 
 def collector(confirmed=None):
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(None)
     c.confirmed = confirmed or set()
     c.site_names = {}
     return c
+
+
+@pytest.mark.asyncio
+async def test_profile_request_usage_counts_network_requests_but_not_cached_reads():
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, text="<html>Example</html>",
+                                      headers={"content-type": "text/html"})
+    ))
+    profile = collector()
+    profile._client = client
+    try:
+        assert await profile._get("https://example.test/") == "<html>Example</html>"
+        assert await profile._get("https://example.test/") == "<html>Example</html>"
+        assert profile.request_total == 1
+    finally:
+        await client.aclose()
 
 
 # ── agency detection (the highest-value signal) ──

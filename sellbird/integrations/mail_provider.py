@@ -36,6 +36,8 @@ class SendResult:
     # The provider may have accepted the message (timeout, dropped connection,
     # 5xx after the request went out). Never retry: the Sender marks it unknown.
     uncertain: bool = False
+    smtp_code: int | None = None
+    smtp_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,7 @@ def save_if_signed_in_as(record: dict, expected_address: str | None,
         expected = expected_address.strip().lower()
         try:
             got = read_address()
-        except Exception as e:  # network or a malformed response
+        except (ValueError, TypeError, OSError) as e:  # network or a malformed response
             print(f"  Could not read which account signed in: {type(e).__name__}")
             return False
         if got != expected:
@@ -106,6 +108,7 @@ def save_if_signed_in_as(record: dict, expected_address: str | None,
 class InboundMessage:
     provider_id: str         # provider-unique id, used for reply dedup
     from_email: str
+    to_email: str = ""
     subject: str = ""
     body: str = ""
     message_id: str = ""     # RFC Message-ID header
@@ -114,6 +117,10 @@ class InboundMessage:
     date: str = ""
     is_bounce: bool = False
     headers: dict = field(default_factory=dict)
+    has_attachments: bool = False
+    folder: str = "inbox"
+    uidvalidity: str = ""
+    uid: str = ""
 
 
 BOUNCE_SENDERS = ("mailer-daemon", "postmaster", "mail delivery subsystem")
@@ -164,7 +171,7 @@ def strip_quoted_reply(body: str) -> str:
         m = pattern.search(text)
         if m and m.start() < cut:
             cut = m.start()
-    head, tail = text[:cut], ""
+    head = text[:cut]
     for pattern in _ATTRIBUTION_HEADERS:
         m = pattern.search(head)
         if not m:

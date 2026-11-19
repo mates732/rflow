@@ -7,7 +7,7 @@ services:
         SELLBIRD_GID: ${SELLBIRD_GID:-${HARVEY_GID:-1000}}
     # Supported on native Linux. Keep the dashboard's loopback-only bind.
     network_mode: host
-    command: ["dashboard"]
+    command: ["python", "-m", "sellbird.cli", "dashboard"]
     volumes:
       # Mount the checkout directory, not individual config files: setup and
       # training atomically replace files and create sellbird.local.yaml.

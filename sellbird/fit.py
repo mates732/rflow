@@ -117,3 +117,155 @@ def company_fit(company: dict, prospects: list[dict], observations: list[dict],
 
     return min(score, 100), reasons
 
+
+def company_fit_explanation(
+    company: dict, prospects: list[dict], observations: list[dict], outbox: list[dict],
+    config, *, verified_facts: list[dict] | None = None,
+    dnc: list[str] | None = None,
+) -> dict:
+    """Return the legacy fit plus evidence-aware, separately assessed dimensions."""
+    fit, reasons = company_fit(company, prospects, observations, config, dnc)
+    if dnc is None:
+        dnc = getattr(getattr(config, "compliance", None), "do_not_contact", None) or []
+    domain = (company.get("domain") or "").lower()
+    excluded = bool(domain and dnc and do_not_contact_match(f"x@{domain}", dnc))
+
+    facts = verified_facts or []
+    industry_facts = [
+        fact for fact in facts
+        if fact.get("fact_type") == "industry" and fact.get("verification_status") == "verified"
+    ]
+    target_industries = {item.strip().lower() for item in config.icp.industries or []}
+    matching_industry = next((
+        fact for fact in industry_facts
+        if str(fact.get("fact_value") or "").strip().lower() in target_industries
+    ), None)
+    suitability = {
+        "score": (20 if matching_industry else 0) if industry_facts else None,
+        "maximum": 20,
+        "status": "verified_match" if matching_industry else (
+            "verified_non_match" if industry_facts else "unknown"
+        ),
+        "reasons": ([f"verified industry: {matching_industry['fact_value']}"]
+                    if matching_industry else
+                    ["verified industry is outside the configured ICP"]
+                    if industry_facts else ["no current verified industry fact"]),
+        "evidence_ids": [str(fact.get("evidence_id") or "") for fact in industry_facts
+                         if fact.get("evidence_id")],
+        "source_urls": list(dict.fromkeys(
+            str(fact.get("source_url") or "") for fact in industry_facts
+            if fact.get("source_url")
+        )),
+    }
+
+    live = [
+        prospect for prospect in prospects
+        if (prospect.get("status") or "") not in DEAD_STATUSES
+        and not (dnc and prospect.get("email")
+                 and do_not_contact_match(prospect["email"], dnc))
+    ]
+    excluded = excluded or bool(prospects and not live)
+    reachable = [prospect for prospect in live
+                 if (prospect.get("email_status") or "").lower() == "verified"]
+    contact_quality = {
+        "score": 25 if reachable else None,
+        "maximum": 25,
+        "status": "verified_reachable" if reachable else (
+            "unverified_contact_data" if live else "unknown"
+        ),
+        "reasons": (["at least one eligible contact has a verified email"]
+                    if reachable else
+                    ["contact records exist, but no verified email is available"]
+                    if live else ["no eligible contact evidence"]),
+        "prospect_ids": [str(prospect.get("id") or "") for prospect in reachable
+                         if prospect.get("id")],
+    }
+
+    roles = current_roles(observations)
+    terms = _hiring_terms(config.icp)
+    matching_roles = [
+        observation for observation in roles
+        if _role_matches(observation.get("value_text") or "", terms)
+    ]
+    role_evidence = [
+        observation for observation in matching_roles
+        if observation.get("evidence_url")
+    ]
+    opportunity_known = bool(roles)
+    opportunity = {
+        "score": 25 if role_evidence else 0 if opportunity_known else None,
+        "maximum": 25,
+        "status": "matching_role_observed" if role_evidence else (
+            "no_matching_role_observed" if opportunity_known else "unknown"
+        ),
+        "reasons": (["an ICP-matching open role has a source URL"]
+                    if role_evidence else
+                    ["current hiring observations contain no source-backed ICP match"]
+                    if opportunity_known else ["no current hiring observation"]),
+        "observation_ids": [str(row.get("id") or "") for row in role_evidence if row.get("id")],
+        "source_urls": list(dict.fromkeys(
+            str(row.get("evidence_url") or "") for row in role_evidence
+            if row.get("evidence_url")
+        )),
+    }
+
+    outbox_by_status = {}
+    for item in outbox:
+        outbox_by_status.setdefault(str(item.get("status") or ""), []).append(item)
+    prospect_statuses = {str(item.get("status") or "") for item in prospects}
+    if "meeting" in prospect_statuses or "replied" in prospect_statuses:
+        engagement_status = "responded"
+    elif outbox_by_status.get("sent") or "contacted" in prospect_statuses:
+        engagement_status = "contacted"
+    elif prospects or outbox:
+        engagement_status = "not_yet_contacted"
+    else:
+        engagement_status = "unknown"
+    engagement = {
+        "status": engagement_status,
+        "source_record_ids": [
+            str(item.get("id") or "") for item in outbox_by_status.get("sent", [])
+            if item.get("id")
+        ] + [
+            str(item.get("id") or "") for item in prospects
+            if item.get("id") and item.get("status") in {"replied", "meeting", "contacted"}
+        ],
+    }
+
+    known_dimensions = (suitability, contact_quality, opportunity)
+    points = sum(item["score"] for item in known_dimensions if item["score"] is not None)
+    assessed_maximum = sum(
+        item["maximum"] for item in known_dimensions if item["score"] is not None
+    )
+    if excluded:
+        priority = "excluded"
+    elif engagement_status == "responded":
+        priority = "engaged"
+    elif suitability["status"] == "verified_match" and contact_quality["status"] == "verified_reachable":
+        priority = "qualified"
+    elif points:
+        priority = "evidence_available"
+    else:
+        priority = "insufficient_evidence"
+
+    return {
+        "legacy_fit": fit,
+        "legacy_reasons": reasons,
+        "priority": priority,
+        "verified_points": points,
+        "assessed_maximum": assessed_maximum,
+        "unassessed_dimensions": [
+            name for name, value in (
+                ("company_suitability", suitability),
+                ("contact_quality", contact_quality),
+                ("business_opportunity", opportunity),
+            ) if value["score"] is None
+        ],
+        "dimensions": {
+            "company_suitability": suitability,
+            "contact_quality": contact_quality,
+            "business_opportunity": opportunity,
+            "engagement": engagement,
+        },
+    }
+

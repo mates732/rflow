@@ -33,8 +33,7 @@ def _public_address(value: str) -> str:
     if (not address.is_global or address.is_multicast or address.is_reserved
             or address.is_unspecified):
         raise ValueError("Address is not public")
-    if isinstance(address, ipaddress.IPv6Address):
-        if (address.is_site_local or address.ipv4_mapped or address.sixtofour or address.teredo
+    if isinstance(address, ipaddress.IPv6Address) and (address.is_site_local or address.ipv4_mapped or address.sixtofour or address.teredo
                 or any(address in network for network in _TRANSLATION_NETWORKS)):
             raise ValueError("Translated IPv6 addresses are not supported")
     return str(address)
@@ -85,7 +84,7 @@ class PublicHTTPTransport(httpx.AsyncBaseTransport):
                 addresses.sort(key=lambda value: ipaddress.ip_address(value).version)
         except ValueError as exc:
             raise UnsafeURLError("Website resolves to a non-public destination", request=request) from exc
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise httpx.ConnectTimeout("Website DNS resolution timed out", request=request) from exc
         except OSError as exc:
             raise httpx.ConnectError("Website DNS resolution failed", request=request) from exc

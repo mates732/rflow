@@ -19,8 +19,8 @@ site-packages and the app would silently read/write the wrong files.
 
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Mapping
 
 HOME_ENV = "SELLBIRD_HOME"
 APP_DIR = "sellbird"

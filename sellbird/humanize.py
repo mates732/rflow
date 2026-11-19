@@ -126,7 +126,7 @@ Return ONLY a JSON object: {{"subject": "...", "body": "..."}}"""
         rewrite = await brain.think_json(
             prompt, session_id="sellbird-humanizer", agent=agent, task="humanize",
         )
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         logger.warning(f"Humanizer pass failed, keeping draft: {e}")
         return draft
     if not _acceptable(draft, rewrite):

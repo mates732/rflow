@@ -31,13 +31,17 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass, field, fields
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Literal
 
 import aiosqlite
 
 from sellbird.config import WarmupConfig, cold_daily_cap
-from sellbird.integrations.mail_provider import MailIdentity, MailProvider, identity_from_config
+from sellbird.integrations.mail_provider import (
+    MailIdentity,
+    MailProvider,
+    identity_from_config,
+)
 from sellbird.secrets import SecretStore, SecretStoreUnavailable
 from sellbird.state import StateManager, _new_id, _norm
 
@@ -268,9 +272,8 @@ class MailboxStore(StateManager):
         if kind:
             query += " AND kind = ?"
             args += (kind,)
-        async with self._connect() as db:
-            async with db.execute(query, args) as cur:
-                return (await cur.fetchone())[0]
+        async with self._connect() as db, db.execute(query, args) as cur:
+            return (await cur.fetchone())[0]
 
     async def queued_first_emails(self) -> dict[str, int]:
         """Unsent first emails waiting on each inbox: room they will take."""
@@ -326,7 +329,7 @@ class MailboxStore(StateManager):
 def _local_midnight_utc_iso(now: datetime) -> str:
     """Local midnight today, as the naive UTC text sent_at is stored in."""
     midnight = now.astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
-    return midnight.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    return midnight.astimezone(UTC).replace(tzinfo=None).isoformat()
 
 
 def per_inbox_cap(email_cfg) -> int:
@@ -441,7 +444,7 @@ def check_warmup_start(value: str) -> str:
     except ValueError:
         raise ConnectRefused("Give the day this inbox started warming up as YYYY-MM-DD, "
                              "or leave it out for an established inbox.") from None
-    if (day - datetime.now(timezone.utc).date()).days > 1:
+    if (day - datetime.now(UTC).date()).days > 1:
         raise ConnectRefused("The warmup start can't be in the future.")
     return day.isoformat()
 
@@ -664,7 +667,7 @@ async def load_inboxes(state, config, env, main_provider: MailProvider | None, *
         else:
             try:
                 provider = build_provider(row, config=config, env=env, secrets=secrets)
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 # One bad row must not take every inbox down. Type name only:
                 # the message could carry settings.
                 logger.error(f"Inbox {row.get('address', '')}: can't be used ({type(e).__name__})")

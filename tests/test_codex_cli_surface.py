@@ -23,7 +23,7 @@ import shutil
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -76,7 +76,7 @@ def _fake_native_login(tmp_path):
         "tokens": {"id_token": _jwt({"email": "fake@example.invalid", **claims}),
                    "access_token": _jwt(claims), "refresh_token": "fake-refresh",
                    "account_id": "acct-fake"},
-        "last_refresh": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "last_refresh": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }))
     auth.chmod(0o600)
     return native

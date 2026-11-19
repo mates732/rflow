@@ -45,7 +45,7 @@ async def site_facts(state, company_id: str) -> list[str]:
         return []
     try:
         rows = await lookup(company_id=company_id, latest_only=True, limit=500)
-    except Exception:
+    except (ValueError, TypeError, OSError):
         return []
     current = {r.get("signal_code"): r.get("value_num") for r in rows}
 

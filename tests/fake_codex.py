@@ -143,6 +143,33 @@ def answer_for(prompt):
         if "remove me" in low:
             return "unsubscribe"
         return "interested" if "pricing" in low else "question"
+    if "classify into exactly one:" in low:
+        return json.dumps({
+            "category": "service_question",
+            "confidence": 0.99,
+            "summary": "Asked about the fictional service",
+            "escalation_reason": "",
+            "draft_reply": "Happy to help. The service supports basic customer questions.",
+            "source_ids": ["e2e-service"],
+        })
+    if "you are an independent reviewer" in low:
+        return json.dumps({
+            "decision": "PASS",
+            "confidence": 0.99,
+            "checks": {
+                "factual_accuracy": "pass",
+                "relevance": "pass",
+                "language": "pass",
+                "completeness": "pass",
+                "security": "pass",
+                "policy_compliance": "pass",
+                "customer_intent": "pass",
+            },
+            "issues": [],
+            "required_changes": [],
+            "reasoning_summary": "The answer is supported by approved facts.",
+            "approved_response": "Happy to help. The service supports basic customer questions.",
+        })
     if '"delay_days"' in prompt:
         return json.dumps([
             {"step": 1, "subject": "front desk", "delay_days": 0,

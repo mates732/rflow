@@ -4,11 +4,11 @@
 
 This is the part that makes Sellbird different from a black box, and it is deliberately not skippable.
 
-Sellbird knows how to collect **29 signals** about a business. It does not collect any of them until you say so. On first run it *proposes* the catalog; you confirm, skip, or reject each one in the dashboard or from the terminal:
+Sellbird knows how to collect **30 signals** about a business. It does not collect any of them until you say so. On first run it *proposes* the catalog; you confirm, skip, or reject each one in the dashboard or from the terminal:
 
 ```bash
 sellbird signals                       # review the catalog
-sellbird signals --confirm free        # everything that costs nothing (26 of them)
+sellbird signals --confirm free        # everything that costs nothing (27 of them)
 sellbird signals --confirm SERP_RANK   # a paid one, opted into explicitly
 ```
 
@@ -31,6 +31,7 @@ Every signal shows what it is in plain language, **what it costs**, and how many
 | | `YC_BACKED`, `ACCELERATOR`, `FUNDING_ROUND` | A startup, as its own site says: YC or another accelerator (with the batch or cohort), or a raise it announced (round, amount, date). |
 | **People** | `CONTACT_FOUND`, `DECISION_MAKER_TITLE`, `LIKELY_OWNER`, `REGISTRY_VERIFIED` | Who decides, and whether they own the place. |
 | **Contact** | `EMAIL_PATTERN`, `EMAIL_STATUS`, `CONTACT_FORM_URL` | Whether you can actually reach them. |
+| | `BUSINESS_CONTACT` | Public phones, emails, contact pages/forms, addresses and opening hours. Each JSON finding keeps its published/normalized value, page URL and observation timestamp; phones also retain their original formatting. Published does not mean verified. |
 
 ### Then a cohort is a query, not a list
 
@@ -42,6 +43,139 @@ Has a marketing agency  AND  running Google Ads  AND NOT  already has online boo
 ```
 
 That is a campaign with a reason behind it. You know exactly why each of those 23 is on the list, and so does the email Sellbird writes them.
+
+---
+
+## Local-business discovery and contact-only enrichment
+
+Opt in explicitly in the config file Sellbird reads (`sellbird.local.yaml`
+wins over `sellbird.yaml`). Do not change mailbox, approval or sending settings
+to configure discovery. For example, an initial two-query Czech trial:
+
+```yaml
+icp:
+  # Keep your other ICP fields, including titles and company_size.
+  industries: ["zubní ordinace", "fyzioterapie"]
+  geography: ["Praha, Czech Republic"]
+  local_business: true
+  country_code: CZ
+  language_code: cs
+```
+
+Industries are search phrases, not verified classifications. Use the words
+local customers search for. `keyword_variants` adds searches; it does not
+replace the industry phrase. Country-only geography entries also produce
+searches, so omit them for a city-specific trial.
+
+Local mode keeps uncertain hits for review and excludes only clear
+nonbusiness/directory evidence. It does not reject unknown size, a basic
+website, missing schema, or a non-country TLD. Serper uses the explicit
+country/language options and respects both depth and per-query limit, with
+at most ten results per request. Query cost is an estimate of submitted
+requests, not a billing receipt; the spend guard uses it even when billing
+information is unavailable.
+
+Every retained hit gets a discovery-source row carrying its query, provider,
+title, snippet, URL and timestamp, including repeat hits. Existing businesses
+are not deleted or replaced.
+
+```bash
+sellbird discover --provider serper --city "Praha, Czech Republic" \
+  --depth 10 --limit 10 --max-spend 0.002 --no-profile --estimate
+```
+
+This estimate is offline and does not initialize/migrate the database.
+It must show **two** queries and **$0.002** for the example above. Only after
+authorizing the API credit use, repeat without `--estimate`. That produces at
+most 20 raw hits, not a guarantee of 20 qualified businesses.
+
+Confirm `BUSINESS_CONTACT` yourself before collecting public contact details.
+Explicit code confirmation seeds only the requested definitions, not other
+missing catalog entries. `all`, `free` and catalog display still seed the full
+catalog. Confirmation writes production data and needs separate approval.
+Then use the discovery run ID shown in the run log to keep profiling scoped:
+
+```bash
+sellbird signals --confirm BUSINESS_CONTACT
+sellbird profile --run-id DISCOVERY_RUN_ID --limit 20 --force
+sellbird qualify --run-id DISCOVERY_RUN_ID
+```
+
+`--force` bypasses freshness only within an explicit discovery run; without
+`--run-id` it is refused. Unknown or non-discovery run IDs are errors. The
+selected run supplies the service phrase and target location even for an
+existing company previously found elsewhere. The CLI reports the selected,
+limit-capped count rather than the global backlog.
+
+`qualify` is a read-only private JSON report, with no database initialization,
+network call, prospect creation or legal authorization. It uses only profiles
+explicitly linked to the requested discovery run, preserving source URLs and
+timestamps. Categories are relevant with published email, relevant without
+email, manual review, and rejected identity. Target location is separate from
+the company's known location. Missing domain/deliverability checks remain
+unknown/unverified; syntax alone never establishes deliverability or consent.
+Keep this report private; never publish its live contact data.
+
+The separate contacts command below creates prospects. Do not run it for a
+discovery/contact-only trial:
+
+```bash
+sellbird contacts --run-id DISCOVERY_RUN_ID --limit 20
+```
+
+Actual collector commands initialize/upgrade the database; get approval and
+take an SQLite online backup before using them on an existing installation.
+The additive migration preserves historical records. No migration is needed
+for estimate-only discovery.
+
+Profiling uses three workers, per-domain request spacing, URL-result caching,
+two attempts for transient failures, a 1.5 MB response cap, and request and
+per-company deadlines. Local passes have a 16-request/90-second company
+budget; generic passes have a 40-request/180-second budget. Unsafe targets,
+permanent HTTP errors and bot challenges are not retried.
+
+Local identity needs evidence that the business itself provides the requested
+service, not simply that it markets or sells software/equipment to that industry.
+The homepage and relevant contact pages contribute service and location evidence;
+ambiguous claims stay in review. This remains a conservative website check, not
+proof of ownership or a registry lookup.
+
+Local passes collect identity and contact evidence before optional signals.
+Optional reads have at most 20 seconds within the existing company deadline.
+Exhausting their remaining request/time budget stops optional collection without
+inventing negative startup, funding or hiring observations. A validated contact
+profile can remain completed with an `optional_request_budget_exhausted` or
+`optional_deadline_exceeded` note. Exhaustion during the core reads still needs
+review; it is not evidence that the business fails the identity check.
+
+`profile_checked_at` still means **attempted**, not successful. The run log
+tracks attempted/completed/failed/review counts, observation counts and
+heartbeats. Per-company attempts expose reachability, identity status,
+contact count, source URL, failure reason and timestamps. Consistent service,
+location and contact evidence is validation for this workflow, not a legal
+registry check. Missing evidence stays reviewable; a 200 response alone does
+not establish identity. Partial/failed CLI profiling exits nonzero.
+
+`contacts` reads already validated, completed profiles. It creates ICP-matched
+named contacts from confirmed people observations, or same-domain published
+general inboxes from confirmed contact observations. It performs **no**
+discovery, model calls, verification, SMTP probing, drafting, campaigns or
+sending. Addresses remain `guess`, not writable/sendable; named people
+without an email remain unsendable. Phone-only businesses stay company leads,
+not fabricated people. Existing Scout qualification and sending gates are
+unchanged.
+
+Czech national phones need explicit country context or the site's structured
+country; international numbers are validated and normalized to E.164.
+Addresses and hours are stored only as published; missing details are not
+invented. JavaScript-only content, third-party booking widgets and obfuscation
+formats not supported by the parser can still require manual review.
+
+`sellbird profile --recover-stale` explicitly sweeps expired run ownership
+before profiling. It preserves live local owners and owners on other hosts,
+and leaves the historical row with a stale status/reason. Legacy rows lacking
+ownership expire after six hours. Recovery must not be used as proof of a
+specific historical crash; cancellation and process termination are distinct.
 
 ---
 

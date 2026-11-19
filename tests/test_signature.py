@@ -6,6 +6,7 @@ import email
 import email.policy
 import struct
 import zlib
+from email.message import EmailMessage
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,7 +23,6 @@ from sellbird.integrations.signature import (
     set_body,
     signature_problem,
 )
-from email.message import EmailMessage
 
 
 def png(width=2, height=1) -> bytes:
@@ -201,6 +201,7 @@ async def test_smtp_sends_the_signed_message(logo, monkeypatch):
 @pytest.mark.asyncio
 async def test_gmail_sends_the_signed_message(logo):
     import base64
+
     from sellbird.integrations import gmail
     cfg = config(logo=str(logo))
     cfg.persona = SimpleNamespace(name="Sam", email="sam@sender.example", company="Acme")
@@ -241,20 +242,26 @@ async def test_unusable_logo_sends_nothing(tmp_path, provider, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_outbox_holds_while_the_logo_is_unusable(tmp_path, logo, monkeypatch):
+async def test_outbox_holds_while_the_logo_is_unusable(tmp_path, logo):
     from sellbird.state import StateManager
-    from tests.test_outbox_native import Cfg, FakeProvider, _now_iso, make_sender, seed_prospect
+    from tests.test_outbox_native import (
+        FakeProvider,
+        _now_iso,
+        make_sender,
+        seed_prospect,
+    )
     state = StateManager(str(tmp_path / "state.db"))
     await state.init_db()
     pid = await seed_prospect(state)
     item = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="hello", body="Hi Jane.",
-        send_at=_now_iso(), status="approved", campaign_id="c1", step=1,
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
     )
+    assert item and await state.approve_outbox(item) == 1
     provider = FakeProvider()
     sender = make_sender(state, provider)
-    monkeypatch.setattr(Cfg.channels.email, "signature",
-                        SignatureConfig(logo=str(tmp_path / "missing.png")), raising=False)
+    sender.config.channels.email.signature = SignatureConfig(
+        logo=str(tmp_path / "missing.png"))
 
     await sender._drain_due()
 
@@ -263,7 +270,7 @@ async def test_outbox_holds_while_the_logo_is_unusable(tmp_path, logo, monkeypat
     assert held["id"] == item
     assert "missing.png" in (await state.current_sends_held())["reason"]  # Today says why
 
-    monkeypatch.setattr(Cfg.channels.email, "signature", SignatureConfig(logo=str(logo)))
+    sender.config.channels.email.signature = SignatureConfig(logo=str(logo))
     await sender._drain_due()
     assert [s["to"] for s in provider.sent] == ["jane@acme.com"]
 
@@ -300,14 +307,20 @@ def test_a_path_that_cant_even_be_resolved_is_a_problem_not_a_crash(logo):
 async def test_a_logo_that_breaks_mid_drain_leaves_email_waiting_not_failed(tmp_path, monkeypatch):
     from sellbird.integrations.mail_provider import SendResult
     from sellbird.state import StateManager
-    from tests.test_outbox_native import FakeProvider, _now_iso, make_sender, seed_prospect
+    from tests.test_outbox_native import (
+        FakeProvider,
+        _now_iso,
+        make_sender,
+        seed_prospect,
+    )
     state = StateManager(str(tmp_path / "state.db"))
     await state.init_db()
     pid = await seed_prospect(state)
-    await state.add_outbox_item(
+    item = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="hello", body="Hi Jane.",
-        send_at=_now_iso(), status="approved", campaign_id="c1", step=1,
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
     )
+    assert item and await state.approve_outbox(item) == 1
     provider = FakeProvider()
 
     async def broke(*a, **k):

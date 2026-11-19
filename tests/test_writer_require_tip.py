@@ -17,7 +17,7 @@ from sellbird.config import WriterConfig
 from sellbird.models.company import Company
 from sellbird.models.prospect import Prospect
 from sellbird.signals import seed_signal_catalog
-from tests.test_writer_retry import GOOD, FakeBrain, state, status  # noqa: F401  (state is a fixture)
+from tests.test_writer_retry import GOOD, FakeBrain, state, status  # noqa: F401
 
 
 def config(require_tip=None, site_facts=None):
@@ -59,7 +59,7 @@ def test_the_option_is_off_by_default():
 
 
 @pytest.mark.asyncio
-async def test_off_it_writes_for_a_prospect_with_nothing_to_go_on(state):
+async def test_off_it_writes_for_a_prospect_with_nothing_to_go_on(state, approved_product_knowledge):
     pid = await add(state, 1)
     await Writer(FakeBrain(reply=GOOD), state, config(), None).run()
     assert await status(state, pid) == "queued"
@@ -78,7 +78,8 @@ async def test_on_a_prospect_with_nothing_concrete_is_parked_without_a_model_cal
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("basis", ["notes", "site_finding", "signal"])
-async def test_on_a_prospect_with_something_concrete_is_written_for(state, basis):
+async def test_on_a_prospect_with_something_concrete_is_written_for(
+        state, basis, approved_product_knowledge):
     if basis == "notes":
         pid = await add(state, 1, notes="Opened a second shop last spring.")
     elif basis == "site_finding":
@@ -91,7 +92,7 @@ async def test_on_a_prospect_with_something_concrete_is_written_for(state, basis
 
 
 @pytest.mark.asyncio
-async def test_only_the_prospect_without_a_basis_is_parked(state):
+async def test_only_the_prospect_without_a_basis_is_parked(state, approved_product_knowledge):
     bare = await add(state, 1)
     grounded = await add(state, 2, notes="Sponsors a local team.")
     await Writer(FakeBrain(reply=GOOD), state, config(require_tip=True), None).run()
@@ -123,6 +124,7 @@ async def test_skipped_prospects_can_be_put_back_in_line(state):
 def test_retry_writes_no_tip_only_touches_skipped_prospects(state, capsys, monkeypatch):
     import argparse
     import asyncio
+
     from sellbird import cli
     from tests.test_writer_retry import add
 

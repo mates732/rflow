@@ -12,7 +12,7 @@ import asyncio
 import json
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -26,7 +26,7 @@ from sellbird.integrations.precleared import (
     record_hold,
 )
 from sellbird.state import StateManager
-from tests.test_dashboard_signals import client  # noqa: F401 (fixture)
+from tests.test_dashboard_signals import client  # noqa: F401
 from tests.test_outbox_native import FakeProvider, make_sender, seed_prospect
 from tests.test_precleared import OK_BODY, days_pass, mock_status, queue, with_check
 
@@ -185,7 +185,7 @@ async def test_a_switched_off_check_records_nothing(state):
 
 @pytest.mark.asyncio
 async def test_a_stale_or_malformed_hold_is_ignored(state):
-    old = (datetime.now(timezone.utc) - timedelta(hours=27)).isoformat()
+    old = (datetime.now(UTC) - timedelta(hours=27)).isoformat()
     await state.set_setting(STATUS_KEY, json.dumps(
         {"status": "held", "kind": "keyless_limit", "at": old, "since": old}))
     assert await current_hold(state) == {}
@@ -244,10 +244,10 @@ def check_on(monkeypatch, **kwargs):
 
 
 def _now():
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
-def test_today_shows_the_hold_with_its_link(client, monkeypatch):  # noqa: F811
+def test_today_shows_the_hold_with_its_link(client, monkeypatch):
     check_on(monkeypatch)
     _seed(client.db_path, json.dumps({
         "status": "held", "kind": "out_of_checks", "url": CHECKOUT, "waiting": 3,
@@ -263,15 +263,15 @@ def test_today_shows_the_hold_with_its_link(client, monkeypatch):  # noqa: F811
     assert item["tab"] == "controls"
 
 
-def test_today_says_nothing_without_a_hold(client):  # noqa: F811
+def test_today_says_nothing_without_a_hold(client):
     items = client.get("/api/today").json()["items"]
     assert not [i for i in items if i["key"] == "precleared-hold"]
 
 
 def test_cli_status_shows_the_hold(monkeypatch, tmp_path, capsys):
     check_on(monkeypatch)
-    import sellbird.cli as cli
     import sellbird.state as state_mod
+    from sellbird import cli
 
     db = tmp_path / "status.db"
     since = _now()
@@ -295,7 +295,7 @@ def test_cli_status_shows_the_hold(monkeypatch, tmp_path, capsys):
 async def test_since_restarts_after_a_stale_gap(state):
     # A hold last seen days ago (Sellbird stopped, or the check was off) is
     # over: hitting the same kind again starts a new one, not "since" then.
-    old = (datetime.now(timezone.utc) - timedelta(days=3)).replace(microsecond=0).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=3)).replace(microsecond=0).isoformat()
     await state.set_setting(STATUS_KEY, json.dumps({
         "status": "held", "kind": "keyless_limit", "waiting": 1,
         "url": "", "reason": "", "since": old, "at": old,
@@ -376,8 +376,8 @@ def test_hold_message_strips_control_characters_from_a_stored_hold():
 
 
 def test_cli_status_never_prints_control_characters(monkeypatch, tmp_path, capsys):
-    import sellbird.cli as cli
     import sellbird.state as state_mod
+    from sellbird import cli
 
     check_on(monkeypatch)
     db = tmp_path / "status.db"
@@ -398,6 +398,7 @@ def test_cli_status_never_prints_control_characters(monkeypatch, tmp_path, capsy
 async def test_an_escaped_or_encoded_key_is_redacted_too(state, form):
     import re
     from urllib.parse import quote
+
     from sellbird.integrations.precleared import PreclearedClient
 
     key = "pc_live_Ab/Cd+Ef=Gh9"
@@ -453,7 +454,6 @@ async def test_a_checkout_link_on_precleared_is_kept(state):
 
 @pytest.mark.asyncio
 async def test_count_due_cold_outbox_counts_only_due_approved_cold_email(state):
-    from sellbird.agents.sender import Sender  # noqa: F401 (schema in place)
 
     a = await seed_prospect(state, email="a@example.com")
     b = await seed_prospect(state, email="b@example.com")
@@ -467,7 +467,7 @@ async def test_count_due_cold_outbox_counts_only_due_approved_cold_email(state):
     pending = await queue(state, b, to="b@example.com", campaign="c3")
     await state.update_outbox_item(pending, status="pending_review")
 
-    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    now = datetime.now(UTC).replace(tzinfo=None).isoformat()
     assert await state.count_due_cold_outbox(now) == 2
 
 
@@ -501,7 +501,7 @@ async def test_the_hold_is_hidden_when_the_check_does_not_apply(state):
     assert (await current_hold(state))["kind"] == "key_rejected"
 
 
-def test_today_hides_the_hold_when_the_check_is_off(client, monkeypatch):  # noqa: F811
+def test_today_hides_the_hold_when_the_check_is_off(client, monkeypatch):
     check_on(monkeypatch, enabled=False)
     _seed(client.db_path, json.dumps({
         "status": "held", "kind": "key_rejected", "url": "", "waiting": 3,
@@ -514,8 +514,8 @@ def test_today_hides_the_hold_when_the_check_is_off(client, monkeypatch):  # noq
 
 
 def test_cli_status_hides_the_hold_when_the_provider_is_not_native(monkeypatch, tmp_path, capsys):
-    import sellbird.cli as cli
     import sellbird.state as state_mod
+    from sellbird import cli
 
     check_on(monkeypatch, provider="instantly")
     db = tmp_path / "status.db"

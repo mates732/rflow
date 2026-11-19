@@ -27,8 +27,6 @@ def env(tmp_path, monkeypatch):
     db = tmp_path / "data" / "sellbird.db"
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(dash, "DB_PATH", db)
-    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "sellbird.pid")
-    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "sellbird.log")
     monkeypatch.setattr(sellbird_config, "load_config", lambda *a, **k: CONFIG)
     dash.token_store.configure(tmp_path / "data" / "dashboard-token")
 
@@ -67,8 +65,16 @@ def test_companies_carry_fit_and_status_best_fit_first(client):
     acme = rows[0]
     assert acme["fit"] == 100
     assert "hiring: forklift operator" in acme["fit_reasons"]
+    assert acme["fit_explanation"]["dimensions"]["company_suitability"]["status"] == "unknown"
+    assert acme["fit_explanation"]["dimensions"]["business_opportunity"]["status"] == (
+        "matching_role_observed")
     assert acme["register_status"] == "Ready"
     assert rows[2]["register_status"] == "Excluded" and rows[2]["fit"] == 0
+    with sqlite3.connect(dash.DB_PATH) as db:
+        audit = db.execute(
+            "SELECT COUNT(*) FROM actions WHERE action_type='company_fit_scored'"
+        ).fetchone()[0]
+    assert audit == 3
 
 
 def test_profile_has_register_row_and_observations(client):
@@ -97,7 +103,7 @@ def test_best_fit_first_across_more_than_the_page_cap(client, monkeypatch):
 
 
 def test_register_export_failure_is_an_error(client, monkeypatch):
-    import sellbird.register as register
+    from sellbird import register
 
     async def broken(*a, **k):
         raise RuntimeError("boom")

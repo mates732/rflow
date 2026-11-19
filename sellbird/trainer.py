@@ -18,6 +18,7 @@ import yaml
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
+from sellbird.ai_cost_control import CostControlManager
 from sellbird.brain import Brain
 from sellbird.config import BrainConfig, load_brain_config
 from sellbird.public_http import UnsafeURLError, public_http_client
@@ -286,7 +287,7 @@ class FallbackCrawler:
         except UnsafeURLError:
             self.blocked = True
             return "", ""
-        except Exception as e:
+        except OSError as e:
             logger.debug(f"Failed to fetch {url}: {e}")
             return "", ""
 
@@ -310,8 +311,7 @@ class FallbackCrawler:
                 # Strip query params and fragments for cleaner crawling
                 clean = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                 # Skip file downloads
-                if not any(clean.endswith(ext) for ext in (".pdf", ".zip", ".png", ".jpg", ".svg", ".css", ".js")):
-                    if clean not in links:
+                if not any(clean.endswith(ext) for ext in (".pdf", ".zip", ".png", ".jpg", ".svg", ".css", ".js")) and clean not in links:
                         links.append(clean)
 
         return links
@@ -459,6 +459,7 @@ class Trainer:
         self.brain_config = brain_config or load_brain_config()
         self.state = StateManager()
         self.brain = Brain(self.state, self.brain_config)
+        self.brain.budget_manager = CostControlManager(self.state)
         self.scraped_pages: dict[str, str] = {}
 
     async def train(
@@ -488,7 +489,7 @@ class Trainer:
 
         logger.info(f"Training Sellbird on {base_url}...")
         print(f"\n{'='*60}")
-        print(f"  Sellbird Training Mode")
+        print("  Sellbird Training Mode")
         print(f"  Learning from: {base_url}")
         print(f"{'='*60}\n")
 
@@ -571,7 +572,7 @@ class Trainer:
             await self._generate_battle_cards(product_info, competitive_intel)
 
         print(f"\n{'='*60}")
-        print(f"  Training complete!")
+        print("  Training complete!")
         print(f"{'='*60}")
         print(f"\n  Product:      {config['product']['name']}")
         print(f"  Company:      {config['persona']['company']}")
@@ -586,18 +587,18 @@ class Trainer:
             print("  to work it out with you, or open the dashboard's Your company tab.")
             if offer.get("entry_ideas"):
                 print("  Ideas to start from: " + "; ".join(offer["entry_ideas"]))
-        print(f"\n  Files generated:")
+        print("\n  Files generated:")
         print(f"    - {config_path}")
-        print(f"    - skills/product_knowledge.md")
+        print("    - skills/product_knowledge.md")
         if competitive_intel.get("competitors"):
-            print(f"    - skills/competitive_intel.md")
+            print("    - skills/competitive_intel.md")
         if config["persona"].get("email") == guessed_email:
             print(f"\n  Review {config_path} and adjust as needed — especially the")
-            print(f"  persona name/email, which I guessed from your domain.")
+            print("  persona name/email, which I guessed from your domain.")
         else:
             print(f"\n  Review {config_path} and adjust as needed. Emails still go out as")
             print(f"  {config['persona'].get('name', '')} <{config['persona']['email']}>.")
-        print(f"  Then run: sellbird run\n")
+        print("  Then run: sellbird run\n")
 
         return config
 
@@ -901,7 +902,7 @@ Do NOT pursue prospects who:
 
         skills_path = PROJECT_ROOT / "skills" / "product_knowledge.md"
         skills_path.write_text(knowledge, encoding="utf-8")
-        print(f"      Generated: skills/product_knowledge.md")
+        print("      Generated: skills/product_knowledge.md")
 
     async def _generate_battle_cards(self, product_info: dict, competitive_intel: dict):
         """Generate competitive battle cards as a skill file."""
@@ -949,7 +950,7 @@ What prospects do instead of buying a solution like ours:
 
         skills_path = PROJECT_ROOT / "skills" / "competitive_intel.md"
         skills_path.write_text(cards, encoding="utf-8")
-        print(f"      Generated: skills/competitive_intel.md")
+        print("      Generated: skills/competitive_intel.md")
 
     def _build_config(
         self,
@@ -1027,15 +1028,15 @@ def main():
 
     if len(sys.argv) < 2:
         print("Usage: python -m sellbird.trainer <website-url> [max-pages]")
-        print("")
+        print()
         print("Examples:")
         print("  python -m sellbird.trainer https://acmecorp.com")
         print("  python -m sellbird.trainer https://acmecorp.com 200")
-        print("")
+        print()
         print("For deep JS-rendered crawling, add to .env:")
         print("  CLOUDFLARE_ACCOUNT_ID=your_account_id")
         print("  CLOUDFLARE_API_TOKEN=your_api_token")
-        print("")
+        print()
         print("Without Cloudflare credentials, Sellbird will use basic HTTP")
         print("scraping (no JavaScript rendering, limited page discovery).")
         sys.exit(1)

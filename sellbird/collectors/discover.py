@@ -21,14 +21,14 @@ already learned.
 """
 
 import asyncio
-import time
 import base64
 import logging
 import math
 import re
-from html import unescape
+import time
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
+from html import unescape
 from urllib.parse import urlparse
 
 import httpx
@@ -49,7 +49,7 @@ TIMEOUT = httpx.Timeout(connect=10.0, read=45.0, write=10.0, pool=10.0)
 # Anchored on a dot boundary, not the string start: SERP results arrive as
 # `en.wikipedia.org` and `m.facebook.com` at least as often as bare domains,
 # and `^(www\.)?` catches neither.
-JUNK_DOMAIN_PATTERNS = tuple(re.compile(p, re.I) for p in (
+JUNK_DOMAIN_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     # directories & marketplaces
     r"(^|\.)(yelp|yellowpages|superpages|manta|bbb|angi|angieslist|homeadvisor)\.",
     r"(^|\.)(thumbtack|houzz|porch|buildzoom|networx|modernize|nextdoor)\.",
@@ -109,7 +109,7 @@ JUNK_DOMAIN_PATTERNS = tuple(re.compile(p, re.I) for p in (
 ))
 
 # Names that mean the row is a category page or an aggregator, not a business.
-JUNK_NAME_PATTERNS = tuple(re.compile(p, re.I) for p in (
+JUNK_NAME_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
     r"^\s*(top|best|\d+)\s+\d*\s*(best\s+)?\w+.*\b(in|near|of)\b",
     r"\b(directory|listings?|reviews? of|compare|find a)\b",
     # "Ohio HOA Management Company List", "List of Plumbers in Austin"
@@ -130,7 +130,7 @@ def normalize_domain(url_or_domain: str) -> str:
     if "://" not in raw:
         raw = "http://" + raw
     host = (urlparse(raw).hostname or "").strip(".")
-    return host[4:] if host.startswith("www.") else host
+    return host.removeprefix("www.")
 
 
 # ── Business names ────────────────────────────────────────────────────
@@ -141,15 +141,7 @@ def normalize_domain(url_or_domain: str) -> str:
 # the domain — "management" matches managementharbor.com but says nothing.
 
 _TITLE_SEPARATORS = re.compile(r"\s+[|\-–—·•]\s+|\s*[|•·]\s*|:\s+")
-_GENERIC_NAME_WORDS = frozenset("""
-home page welcome official site website hoa hoas management manager managers
-mgmt mgt company companies co inc llc ltd corp firm group services service
-property properties community communities association associations condo
-condominium residential homeowners owners real estate the and of in for best
-top leading trusted local full arizona phoenix az texas tx florida fl
-california ca nevada nv colorado co georgia ga carolina nc usa us america
-roofing roof roofers roofer plumbing plumber plumbers contact about
-""".split())
+_GENERIC_NAME_WORDS = frozenset(["home", "page", "welcome", "official", "site", "website", "hoa", "hoas", "management", "manager", "managers", "mgmt", "mgt", "company", "companies", "co", "inc", "llc", "ltd", "corp", "firm", "group", "services", "service", "property", "properties", "community", "communities", "association", "associations", "condo", "condominium", "residential", "homeowners", "owners", "real", "estate", "the", "and", "of", "in", "for", "best", "top", "leading", "trusted", "local", "full", "arizona", "phoenix", "az", "texas", "tx", "florida", "fl", "california", "ca", "nevada", "nv", "colorado", "co", "georgia", "ga", "carolina", "nc", "usa", "us", "america", "roofing", "roof", "roofers", "roofer", "plumbing", "plumber", "plumbers", "contact", "about"])
 
 
 def _words(text: str) -> list[str]:
@@ -234,7 +226,7 @@ def site_name_from_html(html: str, domain: str) -> str:
     for pat in (r'<meta[^>]+property=["\']og:site_name["\'][^>]*content=["\']([^"\']+)',
                 r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*property=["\']og:site_name',
                 r"(?is)<title[^>]*>(.*?)</title>"):
-        m = re.search(pat, html or "", re.I)
+        m = re.search(pat, html or "", re.IGNORECASE)
         if m:
             candidates.append(unescape(re.sub(r"\s+", " ", m.group(1))).strip())
     # Distinctive brand evidence wins; equally backed names prefer the fullest
@@ -305,7 +297,7 @@ async def geocode_city(state, city: str, radius_km: int = 40,
         )
         r.raise_for_status()
         hits = r.json()
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         logger.warning("geocode failed for %r: %s", city, e)
         return ""
     finally:
@@ -372,6 +364,7 @@ class Business:
     source_url: str = ""
     provider: str = ""
     raw_title: str = ""             # SERP evidence for junk filtering before normalization
+    snippet: str = ""
 
     def identity(self) -> str:
         return self.domain or self.external_id
@@ -388,6 +381,8 @@ class DiscoveryQuery:
     depth: int = 30                  # SERP depth; ignored by listings providers
     limit: int = 100                 # max records to take from one query
     preset: str = ""                 # PRESETS key that built it, if any
+    country_code: str = ""
+    language_code: str = ""
 
     def keyword(self) -> str:
         return f"{self.term} {self.location}".strip()
@@ -827,24 +822,39 @@ class Serper(DiscoveryProvider):
         return 0.001 * len(queries)
 
     async def fetch(self, client, env, query):
+        payload = {"q": query.keyword(), "num": max(1, min(query.depth, query.limit, 10))}
+        if query.country_code:
+            payload["gl"] = query.country_code.lower()
+        if query.language_code:
+            payload["hl"] = query.language_code
         r = await client.post(
             "https://google.serper.dev/search",
             headers={"X-API-KEY": env["serper_api_key"],
                      "Content-Type": "application/json"},
             # Free accounts reject num > 10 (HTTP 400 "Query pattern not
             # allowed for free accounts"), verified 2026-10-26.
-            json={"q": query.keyword(), "num": max(1, min(query.depth, 10))},
+            json=payload,
         )
         r.raise_for_status()
         data = r.json()
         out = []
-        for item in data.get("organic") or []:
+        organic = data.get("organic") or []
+        if not isinstance(organic, list):
+            raise TypeError("Serper organic results must be a list")
+        for item in organic:
+            if not isinstance(item, dict) or not isinstance(item.get("link"), str):
+                logger.warning("Serper returned a malformed result")
+                continue
+            if urlparse(item["link"]).scheme not in ("http", "https"):
+                logger.warning("Serper returned a non-HTTP result")
+                continue
             domain = normalize_domain(item.get("link") or "")
             if not domain:
                 continue
             out.append(Business(
                 name=business_name(item.get("title") or "", domain),
                 raw_title=item.get("title") or "",
+                snippet=item.get("snippet") or "",
                 domain=domain,
                 website=item.get("link") or "",
                 location=query.location,
@@ -853,7 +863,7 @@ class Serper(DiscoveryProvider):
                 source_url=item.get("link") or "",
                 provider=self.key,
             ))
-        return out
+        return out[:query.limit]
 
 
 class TinyFish(DiscoveryProvider):
@@ -976,7 +986,7 @@ class TinyFish(DiscoveryProvider):
                         err_msg = err.get("message", "")
                     elif isinstance(err, str):
                         err_msg = err
-                except Exception:
+                except (ValueError, TypeError):
                     pass
                 raise ProviderExhausted(
                     f"TinyFish refused the search (HTTP 402). {err_msg}".strip())
@@ -1094,6 +1104,18 @@ class OpenStreetMap(DiscoveryProvider):
         "hvac": ['craft=hvac'],
         "electric": ['craft=electrician'],
         "dentist": ['amenity=dentist'],
+        "zubní": ['amenity=dentist'],
+        "zubni": ['amenity=dentist'],
+        "stomatolog": ['amenity=dentist'],
+        "fyzioterap": ['healthcare=physiotherapist'],
+        "rehabilit": ['healthcare=physiotherapist'],
+        "veterin": ['amenity=veterinary'],
+        "autoservis": ['shop=car_repair'],
+        "realit": ['office=estate_agent'],
+        "kosmeti": ['shop=beauty'],
+        "estetick": ['shop=beauty'],
+        "lékařsk": ['amenity=clinic'],
+        "lekarsk": ['amenity=clinic'],
         "lawyer": ['office=lawyer'],
         "attorney": ['office=lawyer'],
         "contractor": ['craft=builder', 'office=construction_company'],
@@ -1520,6 +1542,8 @@ class DiscoveryReport:
     actual_cost: float = 0.0
     found: int = 0
     junk: int = 0
+    review: int = 0
+    consumed_cost_estimate: float = 0.0
     # Counted apart from `junk` on purpose: junk is a judgement about whether
     # a result is a business at all, this is a company the operator has
     # forbidden. Folding them together would hide a do-not-contact list that
@@ -1540,6 +1564,8 @@ class DiscoveryReport:
             "estimated_cost": round(self.estimated_cost, 4),
             "actual_cost": round(self.actual_cost, 4),
             "found": self.found, "junk": self.junk,
+            "review": self.review,
+            "consumed_cost_estimate": round(self.consumed_cost_estimate, 4),
             "excluded": self.excluded,
             "new_companies": self.new_companies,
             "known_companies": self.known_companies,
@@ -1616,7 +1642,7 @@ def preset_templates(spec: dict) -> tuple[str, ...]:
     return tuple(spec.get("terms") or (spec["term"],))
 
 # A hit on careers.acme.com is acme.com's careers page.
-_CAREERS_HOST = re.compile(r"^(careers|jobs|join|work|apply|hiring)\.", re.I)
+_CAREERS_HOST = re.compile(r"^(careers|jobs|join|work|apply|hiring)\.", re.IGNORECASE)
 _SECOND_LEVEL_SUFFIX = {"co", "com", "org", "net", "ac", "gov", "edu", "ltd", "plc", "or", "ne", "go"}
 
 
@@ -1684,7 +1710,9 @@ def build_queries(config, cities: list[str] | None = None,
 
     return [
         DiscoveryQuery(term=term, location=place, depth=depth, limit=limit,
-                       coordinate=coords.get(place, ""), preset=preset if spec else "")
+                       coordinate=coords.get(place, ""), preset=preset if spec else "",
+                       country_code=getattr(icp, "country_code", ""),
+                       language_code=getattr(icp, "language_code", ""))
         for term in terms
         for place in places
     ]
@@ -1703,6 +1731,10 @@ async def run_discovery(
     queries: list[DiscoveryQuery] | None = None,
     max_spend: float = 1.0,
     dry_run: bool = False,
+    daily_key: str = "",
+    max_results: int | None = None,
+    continue_callback=None,
+    progress_callback=None,
 ) -> DiscoveryReport:
     """Discover businesses and record what was learned about them.
 
@@ -1719,8 +1751,10 @@ async def run_discovery(
         raise ValueError(f"unknown discovery provider: {provider_key!r}")
 
     queries = queries or build_queries(config)
-    if provider.needs_coordinates:
-        queries = await resolve_coordinates(state, queries)
+    if any(q.limit < 1 or q.depth < 1 for q in queries):
+        raise ValueError("Discovery depth and limit must be positive")
+    if max_results is not None and max_results < 1:
+        raise ValueError("Total result limit must be positive")
     report = DiscoveryReport(provider=provider_key, queries=len(queries))
     report.estimated_cost = provider.estimate(queries)
 
@@ -1753,9 +1787,15 @@ async def run_discovery(
         report.stopped = "no confirmed signals"
         return report
 
+    if provider.needs_coordinates:
+        queries = await resolve_coordinates(state, queries)
+
+    params = {"queries": len(queries), "estimate": report.estimated_cost}
+    if daily_key:
+        params["daily_key"] = daily_key
     report.run_id = await state.start_run(
         "discover", provider=provider_key,
-        params={"queries": len(queries), "estimate": report.estimated_cost},
+        params=params,
     )
 
     # Resolved once per run, not per result: the list may live in a file, and
@@ -1772,12 +1812,23 @@ async def run_discovery(
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
             for i, query in enumerate(queries):
+                if continue_callback and not await continue_callback():
+                    report.stopped = "operator paused or stopped the acquisition job"
+                    break
+                if max_results is not None:
+                    remaining = max_results - report.found
+                    if remaining <= 0:
+                        report.stopped = "total result limit reached"
+                        break
+                    query = replace(query, limit=min(query.limit, remaining))
                 # The kill switch is read between batches, not once at the
                 # top: a long run has to be stoppable while it is running.
                 if await state.get_setting("discovery_paused"):
                     report.stopped = "paused"
                     break
-                if report.actual_cost > max_spend:
+                used = max(report.actual_cost, report.consumed_cost_estimate)
+                if used > max_spend or (provider_key == "serper" and
+                                       used + provider.estimate([query]) > max_spend + 1e-9):
                     report.stopped = "budget reached"
                     break
                 if i and provider.key == "osm":
@@ -1795,7 +1846,7 @@ async def run_discovery(
                     logger.warning("discover: %s stopped: %s", provider_key, e)
                     report.stopped = str(e)
                     break
-                except Exception as e:
+                except (ValueError, TypeError, OSError) as e:
                     # A failure is an observation about the run, not a reason
                     # to lose the queries that already succeeded.
                     logger.warning("discover: %s failed on %r: %s",
@@ -1804,12 +1855,29 @@ async def run_discovery(
                     continue
                 finally:
                     report.actual_cost += provider.last_cost
+                    if provider_key == "serper":
+                        report.consumed_cost_estimate += provider.estimate([query])
+                    if progress_callback:
+                        await progress_callback(
+                            report.queries_ran, len(queries), report.actual_cost)
 
                 if provider.last_error:
                     report.errors.append(f"{query.keyword()}: {provider.last_error}")
+                if max_results is not None:
+                    found = found[:max_results - report.found]
                 report.found += len(found)
                 batch = []
                 for biz in found:
+                    relevance = "unvalidated"
+                    if getattr(config.icp, "local_business", False) and not query.preset:
+                        from sellbird.collectors.business_contacts import (
+                            local_relevance,
+                        )
+                        relevance = local_relevance(
+                            f"{biz.raw_title or biz.name} {biz.snippet}", query.term, query.location)
+                        if relevance == "rejected":
+                            report.junk += 1
+                            continue
                     if query.preset == "hiring" and biz.domain and not is_junk(biz.domain):
                         # Judged on the host as found first: jobs.lever.co
                         # stripped would be lever.co, a vendor, not junk.
@@ -1831,13 +1899,21 @@ async def run_discovery(
                     first = ident not in seen
                     if first:
                         seen.add(ident)
-                        company_id, is_new = await _upsert(state, biz, query)
+                        company_id, is_new = await _upsert(
+                            state, biz, query, local_business=getattr(config.icp, "local_business", False))
+                        if relevance == "review":
+                            report.review += 1
                         if is_new:
                             report.new_companies += 1
                         else:
                             report.known_companies += 1
                         company_ids[ident] = company_id
                     company_id = company_ids[ident]
+                    await state.record_discovery_source(
+                        company_id, report.run_id, query.keyword(), biz.source_url,
+                        biz.provider, biz.raw_title or biz.name, biz.snippet, relevance,
+                        query.location,
+                    )
                     phrase = biz.keyword or query.keyword()
                     for code, value in zip(RANK_CODES, _rank_tuple(biz)):
                         if value is not None:
@@ -1887,23 +1963,29 @@ async def run_discovery(
                 if batch:
                     report.observations += await state.add_observations(
                         batch, run_id=report.run_id)
+                await state.heartbeat_run(report.run_id)
                 if provider.stop_reason:
                     report.stopped = provider.stop_reason
                     break
 
+        await state.record_run_usage(
+            report.run_id, {"provider_queries": report.queries_ran})
         await state.finish_run(report.run_id, status="completed",
                                records=report.new_companies + report.known_companies,
                                cost_usd=report.actual_cost)
     except Exception as e:
         logger.exception("discover run failed")
         report.errors.append(str(e))
+        await state.record_run_usage(
+            report.run_id, {"provider_queries": report.queries_ran})
         await state.finish_run(report.run_id, status="failed",
                                records=report.new_companies,
                                cost_usd=report.actual_cost, error=str(e))
     return report
 
 
-async def _upsert(state, biz: Business, query: DiscoveryQuery) -> tuple[str, bool]:
+async def _upsert(state, biz: Business, query: DiscoveryQuery,
+                  local_business: bool = False) -> tuple[str, bool]:
     """Record the business, returning (id, was_new)."""
     # Look before inserting, so "already knew this one" is a fact we report
     # rather than something inferred from an insert's return value.
@@ -1914,6 +1996,8 @@ async def _upsert(state, biz: Business, query: DiscoveryQuery) -> tuple[str, boo
         if existing is None and external:
             existing = await state.get_company_by_external_id(external)
     if existing:
+        if biz.phone and not existing.phone:
+            await state.store_company_phone(existing.id, biz.phone)
         return existing.id, False
 
     company = Company(
@@ -1921,8 +2005,9 @@ async def _upsert(state, biz: Business, query: DiscoveryQuery) -> tuple[str, boo
         domain=biz.domain,
         website=biz.website,
         phone=biz.phone,
+        description=biz.snippet,
         industry=biz.category or query.term,
-        location=biz.location or query.location,
+        location="" if local_business and biz.provider == "serper" else biz.location or query.location,
         source=f"discover:{biz.provider}",
         source_url=biz.source_url,
         external_id=biz.external_id,
@@ -2010,4 +2095,3 @@ def provider_menu(env: dict | None = None) -> list[dict]:
         }
         for p in PROVIDERS.values()
     ]
-

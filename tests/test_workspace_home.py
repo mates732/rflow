@@ -70,9 +70,8 @@ def test_use_home_sets_and_resets(tmp_path):
 
 def test_use_home_resets_after_exception(tmp_path):
     a = Home.for_root(tmp_path / "a")
-    with pytest.raises(RuntimeError):
-        with use_home(a):
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), use_home(a):
+        raise RuntimeError("boom")
     assert current_home() != a
 
 

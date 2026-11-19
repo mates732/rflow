@@ -25,7 +25,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import httpx
 
@@ -128,7 +128,7 @@ def _day(x) -> date | None:
         dt = datetime.fromisoformat(x.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return (dt.astimezone(timezone.utc) if dt.tzinfo else dt).date()
+    return (dt.astimezone(UTC) if dt.tzinfo else dt).date()
 
 
 @dataclass(frozen=True)
@@ -257,7 +257,7 @@ async def set_choice(state, choice: str) -> None:
     if choice not in CHOICES:
         raise ValueError(f"choice must be one of {CHOICES}")
     await state.set_setting(CHOICE_KEY, json.dumps(
-        {"choice": choice, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}))
+        {"choice": choice, "at": datetime.now(UTC).isoformat(timespec="seconds")}))
 
 
 def sending_address(config) -> str:

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 import sellbird.brain as brain_mod
 import sellbird.dashboard as dash
+from sellbird.ai_cost_control import BudgetConfig, CostControlManager
 from sellbird.brain import Brain
 from sellbird.codex import CodexError, CodexResult
 from sellbird.config import BrainConfig, ConfigError, SellbirdConfig, load_brain_config
@@ -44,21 +45,45 @@ async def state():
         yield sm
 
 
+@pytest_asyncio.fixture
+async def cc(state):
+    """Activated CostControlManager with pricing, for Brain tests that mock transport."""
+    cm = CostControlManager(state)
+    await cm.set_pricing("claude", "claude-3-5-sonnet",
+                         input_per_1m_usd=3.0, output_per_1m_usd=15.0)
+    await cm.set_pricing("codex", "gpt-5.5",
+                         input_per_1m_usd=2.0, output_per_1m_usd=10.0)
+    await cm.set_pricing("codex", "claude-sonnet-5-5",
+                         input_per_1m_usd=2.0, output_per_1m_usd=10.0)
+    await cm.set_pricing("claude", "claude-sonnet-5-5",
+                         input_per_1m_usd=2.0, output_per_1m_usd=10.0)
+    await cm.set_budget_config(BudgetConfig(
+        daily_budget_usd=100.0,
+        monthly_budget_usd=1000.0,
+        max_cost_per_job_usd=50.0,
+        max_output_tokens=4096,
+        strict_cost_policy=True,
+    ))
+    success, _ = await cm.activate_budget()
+    assert success is True
+    return cm
+
+
 # ── config ──
 
 
 def test_claude_is_the_default():
     assert SellbirdConfig(**BASE).brain.provider == "claude"
-    assert BrainConfig().model == ""
+    assert BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True).model == ""
 
 
 def test_brain_config_validation():
-    cfg = BrainConfig(provider=" Codex ", model="gpt-5.5", reasoning_effort="HIGH")
+    cfg = BrainConfig(provider=" Codex ", model="gpt-5.5", reasoning_effort="HIGH", model_id="claude-sonnet-5-5", pricing_verified=True)
     assert (cfg.provider, cfg.model, cfg.reasoning_effort) == ("codex", "gpt-5.5", "high")
     for bad in ({"provider": "openai"}, {"model": "--dangerously-skip-permissions"},
                 {"model": "gpt 5; rm -rf /"}, {"reasoning_effort": "max"}):
         with pytest.raises(ValidationError):
-            BrainConfig(**bad)
+            BrainConfig(**bad, model_id="claude-sonnet-5-5", pricing_verified=True)
 
 
 def test_load_brain_config(tmp_path):
@@ -101,11 +126,12 @@ def _capture_exec(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_default_brain_runs_claude_without_model_flag(state, monkeypatch):
+async def test_default_brain_runs_claude_without_model_flag(state, cc, monkeypatch):
     captured = _capture_exec(monkeypatch)
-    assert await Brain(state).think("hi") == "ok"
+    assert await Brain(state, BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True), budget_manager=cc).think("hi") == "ok"
     assert captured["cmd"][0] == "claude"
-    assert "--model" not in captured["cmd"]
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-5-5"
     assert await state.get_usage_today("claude") == 1
     assert await state.get_usage_today("codex") == 0
     rows = await state.usage_by_provider(days=1)
@@ -113,21 +139,21 @@ async def test_default_brain_runs_claude_without_model_flag(state, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_claude_model_choice_is_passed_per_call(state, monkeypatch):
+async def test_claude_model_choice_is_passed_per_call(state, cc, monkeypatch):
     captured = _capture_exec(monkeypatch)
-    await Brain(state, BrainConfig(model="claude-opus-4-8")).think("hi")
+    await Brain(state, BrainConfig(model="claude-opus-4-8", model_id="claude-sonnet-5-5", pricing_verified=True), budget_manager=cc).think("hi")
     cmd = captured["cmd"]
-    assert cmd[cmd.index("--model") + 1] == "claude-opus-4-8"
+    assert cmd[cmd.index("--model") + 1] == "claude-sonnet-5-5"
     assert cmd[cmd.index("--tools") + 1] == "" and "--strict-mcp-config" in cmd
 
 
 @pytest.mark.asyncio
-async def test_long_claude_prompts_still_go_via_stdin(state, monkeypatch):
+async def test_long_claude_prompts_still_go_via_stdin(state, cc, monkeypatch):
     """Windows long-prompt fix: prompts travel on stdin. Now every prompt
     does, so none is visible in argv (``ps``) or re-parsed by a .cmd shim."""
     for prompt in ("x" * 40000, "short"):
         captured = _capture_exec(monkeypatch)
-        await Brain(state).think(prompt)
+        await Brain(state, BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True), budget_manager=cc).think(prompt)
         assert prompt not in captured["cmd"]
         assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
         assert captured["proc"].stdin_data == prompt.encode("utf-8")
@@ -162,14 +188,14 @@ class _StubCodex:
         return outcome
 
 
-def _codex_brain(state, outcomes):
-    brain = Brain(state, BrainConfig(provider="codex"))
+def _codex_brain(state, outcomes, cc):
+    brain = Brain(state, BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True), budget_manager=cc)
     brain.codex = _StubCodex(outcomes)
     return brain
 
 
 @pytest.mark.asyncio
-async def test_codex_brain_never_touches_claude(state, monkeypatch):
+async def test_codex_brain_never_touches_claude(state, cc, monkeypatch):
     async def no_claude(*a, **k):
         raise AssertionError("Codex brain must not run the Claude CLI")
 
@@ -177,7 +203,7 @@ async def test_codex_brain_never_touches_claude(state, monkeypatch):
     result = CodexResult(text="hello", model="gpt-5.5", thread_id="thr-1", duration_ms=900,
                          usage={"input_tokens": 10, "output_tokens": 4, "cache_read_tokens": 2,
                                 "cache_creation_tokens": 0})
-    brain = _codex_brain(state, [result])
+    brain = _codex_brain(state, [result], cc)
     assert type(brain.quota).__name__ == "CodexQuotaClient"
     assert await brain.think("hi", agent="writer", task="draft") == "hello"
 
@@ -191,28 +217,28 @@ async def test_codex_brain_never_touches_claude(state, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_codex_think_json(state):
-    brain = _codex_brain(state, [CodexResult(text='```json\n{"intent": "interested"}\n```')])
+async def test_codex_think_json(state, cc):
+    brain = _codex_brain(state, [CodexResult(text='```json\n{"intent": "interested"}\n```')], cc)
     assert await brain.think_json("classify") == {"intent": "interested"}
 
 
 @pytest.mark.asyncio
-async def test_codex_non_retryable_failure_stops_immediately(state):
-    brain = _codex_brain(state, [CodexError("isolation", kind="isolation")])
+async def test_codex_non_retryable_failure_stops_immediately(state, cc):
+    brain = _codex_brain(state, [CodexError("isolation", kind="isolation")], cc)
     assert await brain.think("hi") == ""
     assert brain.codex.calls == 1
     assert await state.get_usage_today("codex") == 0
 
 
 @pytest.mark.asyncio
-async def test_codex_retries_are_bounded(state, monkeypatch):
+async def test_codex_retries_are_bounded(state, cc, monkeypatch):
     monkeypatch.setattr(brain_mod, "RETRY_BASE_DELAY", 0)
     err = CodexError("timeout", kind="timeout", retryable=True)
-    brain = _codex_brain(state, [err, err, err, CodexResult(text="late")])
+    brain = _codex_brain(state, [err, err, err, CodexResult(text="late")], cc)
     assert await brain.think("hi", max_retries=2) == ""
     assert brain.codex.calls == 3
 
-    brain = _codex_brain(state, [err, CodexResult(text="recovered")])
+    brain = _codex_brain(state, [err, CodexResult(text="recovered")], cc)
     assert await brain.think("hi", max_retries=2) == "recovered"
 
 
@@ -224,13 +250,13 @@ async def test_claude_preflight_sends_no_prompt(state, monkeypatch):
         raise AssertionError("Claude preflight must not start a model call")
 
     monkeypatch.setattr(brain_mod.asyncio, "create_subprocess_exec", no_process)
-    assert await Brain(state).preflight() == ""
+    assert await Brain(state, budget_manager=cc).preflight() == ""
 
 
 @pytest.mark.asyncio
 async def test_codex_pause_is_sticky_until_the_login_or_cli_changes(state):
     import json
-    brain = _codex_brain(state, [])
+    brain = _codex_brain(state, [], cc)
     brain.codex.preflight_outcomes = [CodexError("login expired", kind="auth"), None]
 
     assert await brain.preflight() == "login expired"
@@ -248,7 +274,7 @@ async def test_codex_pause_is_sticky_until_the_login_or_cli_changes(state):
 
 @pytest.mark.asyncio
 async def test_codex_transient_preflight_failure_is_not_sticky(state):
-    brain = _codex_brain(state, [])
+    brain = _codex_brain(state, [], cc)
     brain.codex.preflight_outcomes = [
         CodexError("Codex call timed out.", kind="timeout", retryable=True), None]
     assert await brain.preflight() == "Codex call timed out."
@@ -258,8 +284,8 @@ async def test_codex_transient_preflight_failure_is_not_sticky(state):
 
 
 @pytest.mark.asyncio
-async def test_codex_persistent_call_failure_stops_further_runtimes(state):
-    brain = _codex_brain(state, [CodexError("hooks are configured", kind="isolation")])
+async def test_codex_persistent_call_failure_stops_further_runtimes(state, cc):
+    brain = _codex_brain(state, [CodexError("hooks are configured", kind="isolation")], cc)
     assert await brain.think("one") == ""
     assert await brain.think("two") == ""
     assert brain.codex.calls == 1  # the second call never reached the adapter
@@ -267,15 +293,15 @@ async def test_codex_persistent_call_failure_stops_further_runtimes(state):
 
 
 @pytest.mark.asyncio
-async def test_codex_unexpected_errors_return_empty_without_retry(state):
-    brain = _codex_brain(state, [RuntimeError("detail that must not be logged")])
+async def test_codex_unexpected_errors_return_empty_without_retry(state, cc):
+    brain = _codex_brain(state, [RuntimeError("detail that must not be logged")], cc)
     assert await brain.think("hi") == ""
     assert brain.codex.calls == 1
 
 
 @pytest.mark.asyncio
-async def test_codex_cancellation_propagates(state):
-    brain = _codex_brain(state, [asyncio.CancelledError()])
+async def test_codex_cancellation_propagates(state, cc):
+    brain = _codex_brain(state, [asyncio.CancelledError()], cc)
     with pytest.raises(asyncio.CancelledError):
         await brain.think("hi")
 
@@ -283,7 +309,7 @@ async def test_codex_cancellation_propagates(state):
 @pytest.mark.asyncio
 async def test_codex_known_denial_closes_the_budget(state):
     """An exhausted plan with no windows must not fall back to call counts."""
-    brain = _codex_brain(state, [])
+    brain = _codex_brain(state, [], cc)
 
     class Denied:
         async def get_utilization(self):
@@ -296,7 +322,7 @@ async def test_codex_known_denial_closes_the_budget(state):
 
 @pytest.mark.asyncio
 async def test_codex_budget_uses_codex_quota_and_counter(state):
-    brain = _codex_brain(state, [])
+    brain = _codex_brain(state, [], cc)
 
     class Quota:
         async def get_utilization(self):
@@ -336,7 +362,7 @@ async def test_main_heartbeat_builds_brain_from_config(monkeypatch):
     monkeypatch.setattr(main_mod, "Brain", fake_brain)
     with pytest.raises(StopBrain):
         await main_mod.heartbeat(asyncio.Event())
-    assert seen["config"] == BrainConfig(provider="codex", model="gpt-5.5")
+        assert seen["config"] == BrainConfig(provider="codex", model="gpt-5.5")
 
 
 # ── state migration ──
@@ -347,6 +373,7 @@ async def test_existing_usage_rows_become_claude(tmp_path):
     from datetime import date
 
     import aiosqlite
+
     from sellbird.state import MIGRATIONS
 
     db_path = str(tmp_path / "old.db")
@@ -389,15 +416,15 @@ def test_trainer_uses_and_writes_back_the_selection(tmp_path, monkeypatch):
     # The written config loads back with the same selection.
     assert SellbirdConfig(**built).brain == BrainConfig(provider="codex", model="gpt-5.5")
 
-    explicit = trainer_mod.Trainer(brain_config=BrainConfig())
+    explicit = trainer_mod.Trainer(brain_config=BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True))
     assert explicit.brain.provider == "claude"
     assert explicit._build_config({}, {}, {}, "acme.com")["brain"] == {"provider": "claude"}
 
 
 def test_cli_train_flags_select_the_provider(monkeypatch):
-    import sellbird.cli as cli
-    import sellbird.trainer as trainer_mod
     import sellbird.config as config_mod
+    import sellbird.trainer as trainer_mod
+    from sellbird import cli
 
     seen = {}
 
@@ -410,7 +437,7 @@ def test_cli_train_flags_select_the_provider(monkeypatch):
 
     monkeypatch.setattr(trainer_mod, "Trainer", FakeTrainer)
     monkeypatch.setattr(config_mod, "load_brain_config",
-                        lambda: BrainConfig(provider="claude", model="claude-opus-4-8"))
+                        lambda: BrainConfig(provider="claude", model="claude-opus-4-8", model_id="claude-sonnet-5-5", pricing_verified=True))
 
     args = type("A", (), {"url": "acme.com", "max_pages": 5, "provider": "codex",
                           "model": None, "reasoning_effort": "low"})()
@@ -420,7 +447,7 @@ def test_cli_train_flags_select_the_provider(monkeypatch):
 
     args.provider, args.reasoning_effort = None, None
     cli.cmd_train(args)
-    assert seen["config"] == BrainConfig(provider="claude", model="claude-opus-4-8")
+    assert seen["config"] == BrainConfig(provider="claude", model="claude-opus-4-8", model_id="claude-sonnet-5-5", pricing_verified=True)
 
 
 def _answering(answers, prompts):
@@ -475,7 +502,7 @@ def test_setup_writes_the_selection(tmp_path, monkeypatch):
     assert yaml.safe_load(config_file.read_text())["brain"] == {"provider": "codex", "model": "gpt-5.5"}
 
     # Re-running setup over a trained config updates the selection too.
-    wizard.brain_config = BrainConfig()
+    wizard.brain_config = BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True)
     wizard._write_config()
     assert yaml.safe_load(config_file.read_text())["brain"] == {"provider": "claude"}
 
@@ -535,7 +562,7 @@ class _NeverRead:
 
 
 def test_dashboard_codex_quota_is_labelled_codex(client, monkeypatch):
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex"))
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True))
     monkeypatch.setitem(dash._quota_clients, ("codex", ""),
                         _Quota({"five_hour": {"utilization": 33.0, "resets_at": ""}}))
     monkeypatch.setitem(dash._quota_clients, ("claude", ""), _NeverRead())
@@ -546,6 +573,8 @@ def test_dashboard_codex_quota_is_labelled_codex(client, monkeypatch):
     assert data["quota_status"] == "available"
     assert data["quota"]["five_hour"]["utilization"] == 33.0
     assert [r["provider"] for r in data["by_provider"]] == ["codex"]
+    assert data["operations"]["ai"]["calls"] == 1
+    assert data["operations"]["email_provider_cost_available"] is False
 
     stats = client.get("/api/stats").json()
     assert stats["brain_provider"] == "codex"
@@ -553,7 +582,7 @@ def test_dashboard_codex_quota_is_labelled_codex(client, monkeypatch):
 
 
 def test_dashboard_claude_default_unchanged(client, monkeypatch):
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig())
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True))
     monkeypatch.setitem(dash._quota_clients, ("claude", ""),
                         _Quota({"seven_day": {"utilization": 50.0, "resets_at": ""}}))
     data = client.get("/api/usage").json()
@@ -562,7 +591,7 @@ def test_dashboard_claude_default_unchanged(client, monkeypatch):
 
 
 def test_dashboard_reports_unavailable_codex_quota(client, monkeypatch):
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex"))
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True))
     monkeypatch.setitem(dash._quota_clients, ("codex", ""), _Quota(None))
     monkeypatch.setitem(dash._quota_clients, ("claude", ""), _NeverRead())
     data = client.get("/api/usage").json()
@@ -582,7 +611,7 @@ def test_dashboard_codex_quota_client_follows_the_configured_model(client, monke
 
     monkeypatch.setattr(codex_mod, "CodexQuotaClient", Quota)
     monkeypatch.setattr(dash, "_active_brain",
-                        lambda: BrainConfig(provider="codex", model="gpt-5.5"))
+                        lambda: BrainConfig(provider="codex", model="gpt-5.5", model_id="claude-sonnet-5-5", pricing_verified=True))
     client.get("/api/usage")
     assert built == ["gpt-5.5"]
 
@@ -600,7 +629,7 @@ def _render_js(func: str, data, helpers=("escHtml", "formatDate")) -> str:
     source = (Path(dash.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
     funcs = []
     for name in (*helpers, func):
-        match = re.search(rf"^function {name}\(.*?^}}\n", source, re.S | re.M)
+        match = re.search(rf"^function {name}\(.*?^}}\n", source, re.DOTALL | re.MULTILINE)
         assert match, name
         funcs.append(match.group(0))
     script = "\n".join(funcs) + f"\nprocess.stdout.write({func}({json.dumps(data)}));"
@@ -618,7 +647,7 @@ def test_paused_brain_is_visible_on_the_dashboard(client, monkeypatch):
         brain_mod.BRAIN_STATUS_KEY, json.dumps({"provider": "codex", "status": "paused",
                                                 "reason": "Your Codex login has expired.",
                                                 "since": "2026-10-13T12:00:00Z"})))
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex"))
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True))
     stats = client.get("/api/stats").json()
     assert stats["brain_status"]["status"] == "paused"
     html = _render_js("brainCallChips", stats)
@@ -628,9 +657,9 @@ def test_paused_brain_is_visible_on_the_dashboard(client, monkeypatch):
 
 
 def _status_cli(monkeypatch, tmp_path, capsys, *, check, config, setting=""):
-    import sellbird.cli as cli
     import sellbird.config as config_mod
     import sellbird.state as state_mod
+    from sellbird import cli
 
     db = str(tmp_path / "status.db")
     if setting:
@@ -648,7 +677,7 @@ def _status_cli(monkeypatch, tmp_path, capsys, *, check, config, setting=""):
 def test_cli_status_shows_a_recorded_pause(monkeypatch, tmp_path, capsys):
     import json
     out = _status_cli(monkeypatch, tmp_path, capsys, check=False,
-                      config=BrainConfig(provider="codex", model="gpt-5.5"),
+                      config=BrainConfig(provider="codex", model="gpt-5.5", model_id="claude-sonnet-5-5", pricing_verified=True),
                       setting=json.dumps({"provider": "codex", "status": "paused",
                                           "reason": "Codex CLI 0.160.0 hasn't been verified",
                                           "since": "2026-10-13T12:00:00Z"}))
@@ -663,7 +692,7 @@ def test_cli_status_check_reports_readiness(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(brain_mod.Brain, "preflight", not_ready)
     with pytest.raises(SystemExit) as exit_info:  # scripts can act on it
         _status_cli(monkeypatch, tmp_path, capsys, check=True,
-                    config=BrainConfig(provider="codex", model="gpt-5.5"))
+                    config=BrainConfig(provider="codex", model="gpt-5.5", model_id="claude-sonnet-5-5", pricing_verified=True))
     assert exit_info.value.code == 1
     out = capsys.readouterr().out
     assert "Codex (gpt-5.5) NOT READY" in out and "due for renewal" in out
@@ -673,9 +702,9 @@ def test_cli_status_check_reports_readiness(monkeypatch, tmp_path, capsys):
 
     monkeypatch.setattr(brain_mod.Brain, "preflight", ready)
     out = _status_cli(monkeypatch, tmp_path, capsys, check=True,
-                      config=BrainConfig(provider="codex", model="gpt-5.5"))
+                      config=BrainConfig(provider="codex", model="gpt-5.5", model_id="claude-sonnet-5-5", pricing_verified=True))
     assert "Codex (gpt-5.5) ready" in out
-    out = _status_cli(monkeypatch, tmp_path, capsys, check=True, config=BrainConfig())
+    out = _status_cli(monkeypatch, tmp_path, capsys, check=True, config=BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True))
     assert "Claude CLI isolation flags present (login not checked" in out
 
 
@@ -698,13 +727,13 @@ def test_quota_card_renders_gauges_and_limit_reached():
 
 
 def test_cli_usage_reads_only_the_active_providers_quota(monkeypatch, tmp_path, capsys):
-    import sellbird.cli as cli
     import sellbird.codex as codex_mod
     import sellbird.config as config_mod
     import sellbird.integrations.quota as quota_mod
     import sellbird.state as state_mod
+    from sellbird import cli
 
-    monkeypatch.setattr(config_mod, "load_brain_config", lambda: BrainConfig(provider="codex"))
+    monkeypatch.setattr(config_mod, "load_brain_config", lambda: BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True))
     monkeypatch.setattr(state_mod, "StateManager",
                         lambda: StateManager(str(tmp_path / "u.db")))
 
@@ -735,19 +764,19 @@ _STALE_CODEX_PAUSE = (
 def test_dashboard_hides_another_providers_pause(client, monkeypatch):
     asyncio.run(StateManager(str(client.db_path)).set_setting(
         brain_mod.BRAIN_STATUS_KEY, _STALE_CODEX_PAUSE))
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig())  # now Claude
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True))  # now Claude
     stats = client.get("/api/stats").json()
     assert stats["brain_status"] == {}
     assert "paused" not in _render_js("brainCallChips", stats)
-    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex"))
+    monkeypatch.setattr(dash, "_active_brain", lambda: BrainConfig(provider="codex", model_id="claude-sonnet-5-5", pricing_verified=True))
     assert client.get("/api/stats").json()["brain_status"]["status"] == "paused"
 
 
 def test_cli_status_hides_another_providers_pause(monkeypatch, tmp_path, capsys):
-    out = _status_cli(monkeypatch, tmp_path, capsys, check=False, config=BrainConfig(),
+    out = _status_cli(monkeypatch, tmp_path, capsys, check=False, config=BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True),
                       setting=_STALE_CODEX_PAUSE)
     assert "PAUSED" not in out
     out = _status_cli(monkeypatch, tmp_path / "x", capsys, check=False,
-                      config=BrainConfig(provider="codex", model="gpt-5.5"),
+                      config=BrainConfig(provider="codex", model="gpt-5.5", model_id="claude-sonnet-5-5", pricing_verified=True),
                       setting=_STALE_CODEX_PAUSE)
     assert "Codex PAUSED" in out

@@ -65,7 +65,7 @@ async def status(state, pid):
 
 
 @pytest.mark.asyncio
-async def test_a_batch_that_keeps_failing_stops_after_a_few_attempts(state):
+async def test_a_batch_that_keeps_failing_stops_after_a_few_attempts(state, approved_product_knowledge):
     pid = await add(state, 1)
     brain = FakeBrain(reply="not a sequence")
     writer = Writer(brain, state, CONFIG, None)
@@ -83,7 +83,7 @@ async def test_a_batch_that_keeps_failing_stops_after_a_few_attempts(state):
 
 
 @pytest.mark.asyncio
-async def test_a_provider_outage_never_counts_as_an_attempt(state):
+async def test_a_provider_outage_never_counts_as_an_attempt(state, approved_product_knowledge):
     pid = await add(state, 1)
     writer = Writer(FakeBrain(paused="Claude usage limit reached"), state, CONFIG, None)
     for _ in range(MAX_WRITE_ATTEMPTS + 2):
@@ -92,7 +92,7 @@ async def test_a_provider_outage_never_counts_as_an_attempt(state):
 
 
 @pytest.mark.asyncio
-async def test_success_after_a_failure_writes_normally(state):
+async def test_success_after_a_failure_writes_normally(state, approved_product_knowledge):
     pid = await add(state, 1)
     brain = FakeBrain(reply="not a sequence")
     writer = Writer(brain, state, CONFIG, None)
@@ -103,7 +103,7 @@ async def test_success_after_a_failure_writes_normally(state):
 
 
 @pytest.mark.asyncio
-async def test_attempts_are_counted_per_prospect(state):
+async def test_attempts_are_counted_per_prospect(state, approved_product_knowledge):
     # Someone who joins a failing batch late gets their own full set of tries.
     early = await add(state, 1)
     writer = Writer(FakeBrain(reply="not a sequence"), state, CONFIG, None)
@@ -116,7 +116,7 @@ async def test_attempts_are_counted_per_prospect(state):
 
 
 @pytest.mark.asyncio
-async def test_an_empty_reply_is_an_outage_not_a_bad_draft(state):
+async def test_an_empty_reply_is_an_outage_not_a_bad_draft(state, approved_product_knowledge):
     # On Claude a logout, rate limit, timeout or missing CLI returns "" without
     # pausing the brain. Only a reply that came back unusable may count.
     pid = await add(state, 1)
@@ -147,7 +147,7 @@ async def test_the_real_brain_reports_whether_the_model_replied(state, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_given_up_prospects_can_be_retried(state, capsys):
+async def test_given_up_prospects_can_be_retried(state, capsys, approved_product_knowledge):
     pid = await add(state, 1)
     writer = Writer(FakeBrain(reply="not a sequence"), state, CONFIG, None)
     for _ in range(MAX_WRITE_ATTEMPTS):
@@ -178,6 +178,8 @@ async def test_a_cli_reported_api_error_is_no_reply_not_model_text(state, monkey
     # treat it as a draft, and the Writer must not count it as a bad one.
     import sellbird.brain as brain_mod
     from sellbird.brain import Brain
+    from sellbird.config import BrainConfig
+    from tests.test_brain_no_tools import _TestBudget
 
     payloads = []
 
@@ -189,7 +191,11 @@ async def test_a_cli_reported_api_error_is_no_reply_not_model_text(state, monkey
 
     monkeypatch.setattr(brain_mod.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(brain_mod.asyncio, "sleep", no_sleep)
-    brain = Brain(state)
+    brain = Brain(
+        state,
+        BrainConfig(model_id="test-model", pricing_verified=True),
+        budget_manager=_TestBudget(),
+    )
 
     payloads[:] = [{"type": "result", "is_error": True, "result": "API Error: 529 Overloaded"}] * 5
     assert await brain.think("hi", max_retries=1) == ""

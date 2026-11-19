@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sellbird.state import StateManager
@@ -24,7 +24,7 @@ class Analyst:
         logger.info("Analyst: Running performance analysis...")
 
         report = {
-            "generated_at": datetime.utcnow().isoformat(),
+            "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
             "pipeline": await self._pipeline_summary(),
             "campaigns": await self._campaign_performance(),
             "intents": await self._intent_breakdown(),
@@ -37,7 +37,12 @@ class Analyst:
 
         # Write report atomically (temp file + rename) so a crash mid-write
         # never leaves a corrupt analytics.json for the dashboard to choke on.
-        data_dir = Path(self.state.db_path).parent
+        from sellbird import storage
+        if storage.manages_schema(self.state.db_path):
+            from sellbird.workspace_home import current_home
+            data_dir = current_home().data_dir
+        else:
+            data_dir = Path(self.state.db_path).parent
         report_path = data_dir / "analytics.json"
         try:
             tmp_path = report_path.with_suffix(".json.tmp")

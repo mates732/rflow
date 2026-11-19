@@ -141,7 +141,7 @@ def test_the_setting_must_be_text():
 # ── The prompts ──
 
 @pytest.mark.asyncio
-async def test_rules_replace_the_built_in_shape_of_the_first_email(state):
+async def test_rules_replace_the_built_in_shape_of_the_first_email(state, approved_product_knowledge):
     prompt = await personal_prompt(state, RULES)
     assert "OPERATOR'S EMAIL RULES" in prompt and RULES in prompt
     for built_in in ("Under 75 words", "No pitch, no product name", "lowercase, 2-5 words"):
@@ -151,7 +151,7 @@ async def test_rules_replace_the_built_in_shape_of_the_first_email(state):
 
 
 @pytest.mark.asyncio
-async def test_rules_never_lift_the_facts_rule_or_the_untrusted_rule(state):
+async def test_rules_never_lift_the_facts_rule_or_the_untrusted_rule(state, approved_product_knowledge):
     prompt = await personal_prompt(state, RULES)
     assert "never override the FACTS rule" in prompt
     assert "Every claim about the prospect in your email must come from these" in prompt
@@ -161,7 +161,7 @@ async def test_rules_never_lift_the_facts_rule_or_the_untrusted_rule(state):
 
 
 @pytest.mark.asyncio
-async def test_rules_replace_the_built_in_shape_of_the_sequence(state):
+async def test_rules_replace_the_built_in_shape_of_the_sequence(state, approved_product_knowledge):
     prompt = await sequence_prompt(state, RULES)
     assert RULES in prompt
     for built_in in ("Under 75 words", "Under 40 words", "Break-up email", "No pitch",
@@ -174,7 +174,7 @@ async def test_rules_replace_the_built_in_shape_of_the_sequence(state):
 
 
 @pytest.mark.asyncio
-async def test_without_rules_the_prompts_keep_the_built_in_shape(state):
+async def test_without_rules_the_prompts_keep_the_built_in_shape(state, approved_product_knowledge):
     personal = await personal_prompt(state)
     sequence = await sequence_prompt(state)
     assert "OPERATOR'S EMAIL RULES" not in personal + sequence
@@ -186,7 +186,7 @@ async def test_without_rules_the_prompts_keep_the_built_in_shape(state):
 
 
 @pytest.mark.asyncio
-async def test_with_an_opt_out_line_set_the_draft_gets_no_second_one(state):
+async def test_with_an_opt_out_line_set_the_draft_gets_no_second_one(state, approved_product_knowledge):
     compliance = ComplianceConfig(opt_out_line='Reply "no thanks" and I won\'t write again.')
     for prompt in (await personal_prompt(state, RULES, compliance=compliance),
                    await sequence_prompt(state, RULES, compliance=compliance)):
@@ -196,7 +196,7 @@ async def test_with_an_opt_out_line_set_the_draft_gets_no_second_one(state):
 
 
 @pytest.mark.asyncio
-async def test_with_no_opt_out_line_the_operators_own_sentence_is_written(state):
+async def test_with_no_opt_out_line_the_operators_own_sentence_is_written(state, approved_product_knowledge):
     compliance = ComplianceConfig(opt_out_line="")
     prompt = await personal_prompt(state, RULES, compliance=compliance)
     assert "Sellbird adds no opt-out line." in prompt
@@ -205,7 +205,8 @@ async def test_with_no_opt_out_line_the_operators_own_sentence_is_written(state)
 
 
 @pytest.mark.asyncio
-async def test_the_postal_address_is_only_mentioned_when_sellbird_adds_one(state):
+async def test_the_postal_address_is_only_mentioned_when_sellbird_adds_one(
+        state, approved_product_knowledge):
     without = await personal_prompt(state, RULES, compliance=ComplianceConfig())
     with_address = await personal_prompt(
         state, RULES, compliance=ComplianceConfig(postal_address="1 Example St, Springfield"))
@@ -228,7 +229,7 @@ async def test_a_run_with_unusable_rules_writes_nothing(state, tmp_path, caplog)
 
 
 @pytest.mark.asyncio
-async def test_a_run_puts_the_rules_in_every_prompt(state, tmp_path):
+async def test_a_run_puts_the_rules_in_every_prompt(state, tmp_path, approved_product_knowledge):
     path = tmp_path / "rules.md"
     path.write_text(RULES, encoding="utf-8")
     await prospect(state)
@@ -240,7 +241,7 @@ async def test_a_run_puts_the_rules_in_every_prompt(state, tmp_path):
 # ── Review follow-ups ──
 
 @pytest.mark.asyncio
-async def test_rules_never_lift_truthful_subject_lines(state):
+async def test_rules_never_lift_truthful_subject_lines(state, approved_product_knowledge):
     assert 'fake "Re:"' in await personal_prompt(state, RULES)
     assert 'fake "Re:"' in await sequence_prompt(state, RULES)
 
@@ -263,7 +264,9 @@ def test_today_says_the_writer_is_stopped(monkeypatch):
     import asyncio
     import tempfile
     from pathlib import Path
+
     from fastapi.testclient import TestClient
+
     import sellbird.dashboard as dash
     from sellbird.agents.writer import EMAIL_RULES_PROBLEM_KEY
     with tempfile.TemporaryDirectory() as tmp:

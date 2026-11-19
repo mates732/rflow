@@ -15,8 +15,8 @@ import pytest
 
 import harvey
 import harvey.cli
-import sellbird.legacy as legacy
-from tests.test_dashboard_live_status import client, env  # noqa: F401  (fixtures)
+from sellbird import legacy
+from tests.test_dashboard_live_status import client, env  # noqa: F401
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -132,7 +132,7 @@ def test_old_command_says_it_moved_then_runs_sellbird(monkeypatch, capsys):
 @pytest.mark.parametrize("module", ["harvey", "sellbird"])
 def test_both_names_run_as_modules(module):
     result = subprocess.run([sys.executable, "-m", module, "--help"], cwd=ROOT,
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "sellbird" in result.stdout
     assert ("Harvey is now Sellbird" in result.stderr) == (module == "harvey")

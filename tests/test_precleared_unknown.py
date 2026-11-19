@@ -13,7 +13,7 @@ call goes to an httpx.MockTransport.
 import json
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -27,7 +27,12 @@ from sellbird.integrations.precleared import (
     UNKNOWN_RETRY_AFTER,
     PreclearedClient,
 )
-from sellbird.state import MOVED_BACK_PREFIXES, RECHECK_PREFIX, UNKNOWN_HOLD_PREFIX, StateManager
+from sellbird.state import (
+    MOVED_BACK_PREFIXES,
+    RECHECK_PREFIX,
+    UNKNOWN_HOLD_PREFIX,
+    StateManager,
+)
 from tests.test_outbox_native import FakeProvider, make_sender, seed_prospect
 from tests.test_precleared import CONSENT_BODY, OK_BODY, mock_status, queue, with_check
 from tests.test_precleared_pause import make_due_again, people, send_at
@@ -94,7 +99,7 @@ async def test_an_unknown_answer_holds_the_email_with_what_would_settle_it(state
     calls = []
     provider = FakeProvider()
     sender = with_check(make_sender(state, provider), answering(calls, [UNKNOWN_BODY]))
-    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    before = datetime.now(UTC).replace(tzinfo=None)
 
     await sender._drain_due()
 
@@ -135,7 +140,7 @@ async def test_the_second_hold_waits_a_day_and_the_third_unknown_fails_it(state)
 
     await sender._drain_due()  # 1: held for six hours
     await make_due_again(state)
-    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    before = datetime.now(UTC).replace(tzinfo=None)
     await sender._drain_due()  # 2: held for a day
     item = await the_item(state, JANE)
     assert item["status"] == "approved" and item["error"].startswith(UNKNOWN_HOLD_PREFIX)
@@ -253,7 +258,7 @@ async def test_an_old_count_starts_again(state):
     await people(state, [JANE])
     await state.set_setting(UNKNOWN_PREFIX + JANE, json.dumps({
         "inputs": PreclearedClient("GB")._fingerprint(), "attempts": 2,
-        "at": (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(),
+        "at": (datetime.now(UTC) - timedelta(days=40)).isoformat(),
     }))
     sender = with_check(make_sender(state, FakeProvider()), mock_status(200, UNKNOWN_BODY))
 

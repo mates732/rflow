@@ -13,10 +13,13 @@ persona:      { name, company, role, email, tone }
 product:      { name, description, pricing, key_benefits, objection_responses, offer }
 icp:          { industries, titles, company_size, geography, hiring_signals, geo_coordinates }
 channels:
-  email:      { provider: gmail | microsoft | smtp | instantly, max_daily_sends, per_inbox_daily_cap,
-                require_approval, send_to_risky, min_write_score, max_bounce_rate, follow_ups, warmup, send_window, signature }
-usage:        { max_daily_claude_percent, heartbeat_interval_minutes, quiet_hours }
+  email:      { provider: gmail | microsoft | smtp | instantly, sending_mode,
+                max_daily_sends, max_hourly_sends, min_send_interval_minutes,
+                per_inbox_daily_cap, require_approval, send_to_risky, min_write_score,
+                max_bounce_rate, follow_ups, warmup, send_window, signature }
+usage:        { max_daily_claude_percent, quiet_hours }
 brain:        { provider: claude | codex, model, reasoning_effort }   # optional; claude by default
+evidence:     { freshness_days }   # optional overrides for company research evidence
 writer:       { humanizer, site_facts, require_tip }   # optional; humanizer true adds one editing pass per batch using ~/.claude/skills/humanizer/SKILL.md
               # site_facts (default true): the Writer sees what the free homepage signals found (no structured data,
               # a stale or very small site, AI crawlers blocked) so an email can name one concrete thing to change.
@@ -35,14 +38,80 @@ sequence, so Claude calls and sends go to the best matches first.
 
 `follow_ups` (default true) set to `false` makes a campaign stage only its first email on Gmail, Microsoft and SMTP. Steps 2 and 3 are never prepared, so none can go out to someone who has not answered. A reply is still read, and the answer waits in the Outbox for you as usual. The Writer still drafts the whole sequence; the Sender just doesn't stage the later steps.
 
+`sending_mode` can be `manual`, `approval_queue` or `automatic`. `manual`
+turns off background draft generation (an operator can still request drafts);
+`approval_queue` prepares drafts for review; `automatic` sends without per-email
+approval where supported. The dashboard requires typing `automatic` before
+switching modes. The dashboard will not enable Automatic for Instantly because
+remote campaigns bypass the local per-message rate controls. Strict daily
+outreach also refuses Instantly.
+
+### One primary operator
+
+For a single-operator installation, store the primary operator's display name
+in the private, gitignored `data/operator.json` file:
+
+```json
+{"name": "Your Name"}
+```
+
+On macOS and Linux, restrict it to the current user with
+`chmod 600 data/operator.json`. The file accepts only one name; it has no team, role, or
+assignment fields. When configured, outbound drafts and replies always wait
+for manual approval, automatic replies and follow-ups cannot be enabled, and
+the dashboard records the operator's name on approval, rejection, and other
+operator decisions. `needs_human` conversations remain visible in the
+dashboard after restart. External alerts are optional and remain unconfigured
+until a real channel and destination are supplied.
+
+For native Gmail, Microsoft and SMTP sending, `max_hourly_sends` defaults to 5
+(range 1–60) and `min_send_interval_minutes` defaults to 30 (range 0–1440).
+These limits use persisted Outbox send history, so a process restart does not
+reset them. The daily acquisition workflow additionally caps outreach at five
+sends per day; that does not change `max_daily_sends` for regular campaigns.
+
+`daily_workflow` is a legacy configuration section retained so existing
+installations load without migration. R Flow does not execute its schedule or
+start background acquisition. Use the dashboard's Acquisition actions or
+individual CLI commands to run work explicitly. Creating drafts does not
+authorize or send them. The legacy `usage.heartbeat_interval_minutes` setting
+is also retained for configuration compatibility and has no runtime effect.
+
 `max_daily_claude_percent` caps whichever subscription `brain.provider` uses (the name predates Codex support).
 
 If `sellbird.local.yaml` exists it wins. It's gitignored, so a fork can carry real product configuration while the tracked `sellbird.yaml` stays a template — nobody publishes their positioning and pricing by accident.
 
+### Evidence freshness
+
+The Writer and final send gate use only explicit, supported company facts that
+are within their freshness window. Defaults are 365 days for company name and
+official domain, 180 for descriptions, 90 for services and locations, 30 for
+prices and booking methods, and 14 for opening hours. Other fact types default
+to 90 days. Override only the fact types that need a different review cadence:
+
+```yaml
+evidence:
+  freshness_days:
+    pricing: 14
+    opening_hours: 7
+```
+
+Values must be positive whole days. Expired facts are preserved in research
+history but cannot support a current email claim. Refreshing a company profile
+retains prior versions and revalidates drafts that depend on the changed facts.
+Claim reviews and final send outcomes are kept in the append-only audit log.
+The managed PostgreSQL schema contract for these fields is v32; the local
+rehearsal is not authorization to migrate a production database.
+
+For Zoho Mail, use the existing `smtp` provider and the `SMTP_*`/`IMAP_*`
+environment variables documented in [Inbox and Claude email operations](./email-operations.md#zoho-mail).
+Zoho's account-specific Server Configuration Details page is authoritative for
+EU hostnames, particularly for paid organization mailboxes.
+
 ### Commands
 
 ```bash
-sellbird run                   # the heartbeat loop
+sellbird run                   # retired compatibility no-op; does not start work
 sellbird dashboard             # web UI at 127.0.0.1:5555 (--url: print the unlock link)
 sellbird signals               # review/confirm what to prospect against
 sellbird discover              # find businesses; --providers / --estimate
@@ -65,6 +134,7 @@ sellbird trulyinbox connect    # connect TrulyInbox so Sellbird reads the mailbo
 sellbird retry-writes          # retry prospects the Writer gave up on
 sellbird gmail auth            # one-time Gmail OAuth
 sellbird microsoft auth|test  # one-time Microsoft 365 sign-in (docs/microsoft365.md)
+sellbird smtp test             # SMTP + IMAP authentication only; sends no message
 ```
 
 Prospect CSV exports exclude opted-out contacts, including when using
@@ -126,14 +196,15 @@ sellbird inboxes list                                           # each inbox and
 
 ## The menu-bar app
 
-`sellbird tray` puts Sellbird in the macOS menu bar (the Windows tray). It
-starts the dashboard if it isn't running, then lets you start and stop
-Sellbird, pause and resume sending, and open the dashboard, already unlocked.
-Quitting the icon leaves Sellbird running. `sellbird autostart install` starts
+`sellbird tray` puts R Flow in the macOS menu bar (the Windows tray). It
+starts the dashboard if it isn't running, then lets you inspect R Flow status,
+pause and resume sending, and open the dashboard, already unlocked. It does not
+start or stop an agent loop. Quitting the icon leaves the dashboard running.
+`sellbird autostart install` starts
 the icon when you log in: a LaunchAgent on macOS, a Startup-folder shortcut on
 Windows. It only ever touches its own entry, and refuses if something else is
-at that path. Linux has no tray: run `sellbird dashboard` and `sellbird run`
-as services instead.
+at that path. Linux has no tray: run `sellbird dashboard` as a service if
+desired. R Flow does not support a background Sellbird heartbeat service.
 
 ## Your coding agent (MCP)
 
@@ -151,4 +222,3 @@ run would cost, and pause sending. It can't approve or send email, resume
 sending, confirm signals, start discovery, change settings or keys, or delete
 anything: the dashboard answers 403 to the agent's token for every route that
 isn't on its short allowlist (`sellbird/agent_policy.py`).
-

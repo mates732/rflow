@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>R FLOW — Knowledge Review (TEST / ISOLATED)</title>
+  <link rel="stylesheet" href="/static/knowledge-review.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">R FLOW · ruční kontrola znalostí</p>
+      <h1>Review znalostní báze</h1>
+    </div>
+    <span class="test-label">TEST / ISOLATED</span>
+  </header>
+  <main>
+    <section id="unlock-screen" class="unlock-screen" aria-label="Odemknout dashboard" hidden>
+      <h2>Odemknout review dashboard</h2>
+      <p>Vložte soukromý token z uvedeného lokálního souboru. Token se neodesílá mimo tento localhost dashboard.</p>
+      <form id="unlock-form">
+        <label for="unlock-token">Soukromý token</label>
+        <div class="unlock-row">
+          <input id="unlock-token" type="password" autocomplete="off" spellcheck="false" required>
+          <button type="submit">Odemknout</button>
+        </div>
+      </form>
+    </section>
+    <section class="notice" aria-label="Bezpečnostní informace">
+      <strong>Izolované prostředí</strong>
+      <p>Samostatná testovací databáze. Žádné e-maily, AI, kampaně, plánovač ani automatické odpovídání. Znalosti se z tohoto prostředí nepoužívají v zákaznické komunikaci.</p>
+    </section>
+    <div id="message" role="status" aria-live="polite"></div>
+    <section class="filters" aria-label="Filtry znalostí">
+      <label>Status
+        <select id="status-filter">
+          <option value="">Všechny</option>
+          <option value="pending">Čekající</option>
+          <option value="approved">Schválené</option>
+          <option value="rejected">Zamítnuté</option>
+          <option value="needs_revision">Vyžadují revizi</option>
+        </select>
+      </label>
+      <label>Příprava
+        <select id="preparation-filter">
+          <option value="">Vše</option>
+          <option value="ready_for_review">Připraveno k posouzení</option>
+          <option value="needs_revision">Návrh potřebuje opravu</option>
+        </select>
+      </label>
+      <label>Kategorie
+        <select id="category-filter"><option value="">Všechny</option></select>
+      </label>
+      <span id="count" class="count"></span>
+    </section>
+    <section id="entries" class="entries" aria-label="Kandidátní znalosti"></section>
+  </main>
+  <script src="/static/knowledge-review.js"></script>
+</body>
+</html>

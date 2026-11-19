@@ -18,6 +18,6 @@ if sys.version_info < (3, 11):  # pragma: no cover - version guard
 
 # Sellbird used to be called Harvey. Honour HARVEY_* settings before any
 # module reads its SELLBIRD_* counterpart at import time (see sellbird/legacy.py).
-from sellbird.legacy import adopt_legacy_env  # noqa: E402
+from sellbird.legacy import adopt_legacy_env
 
 LEGACY_ENV = adopt_legacy_env()

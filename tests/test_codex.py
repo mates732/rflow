@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -36,7 +36,7 @@ def _jwt(claims: dict) -> str:
 
 def _rfc3339(seconds_ago: float) -> str:
     # Codex writes nanosecond precision.
-    stamp = datetime.fromtimestamp(time.time() - seconds_ago, tz=timezone.utc)
+    stamp = datetime.fromtimestamp(time.time() - seconds_ago, tz=UTC)
     return stamp.strftime("%Y-%m-%dT%H:%M:%S.%f") + "123Z"
 
 

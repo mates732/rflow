@@ -104,7 +104,10 @@ async def collect_prospects(
 
 def _do_not_contact(config) -> list[str]:
     from sellbird.config import (
-        ConfigError, ConfigFileNotFoundError, do_not_contact_from_file, live_do_not_contact,
+        ConfigError,
+        ConfigFileNotFoundError,
+        do_not_contact_from_file,
+        live_do_not_contact,
     )
     if config is not None:
         return live_do_not_contact(config)

@@ -5,7 +5,7 @@ import pytest
 
 import sellbird.dashboard as dash
 from sellbird.integrations import trulyinbox as ti
-from tests.test_dashboard_live_status import client, env  # noqa: F401  (fixtures)
+from tests.test_dashboard_live_status import client, env  # noqa: F401
 
 
 def _step(client):

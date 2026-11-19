@@ -1,0 +1,53 @@
+persona:
+  name: Example Operator
+  company: Your Company
+  role: Business Development
+  email: operator@example.invalid
+  linkedin: ""
+  tone: professional and concise
+
+product:
+  name: Example Service
+  description: A fictional service for isolated tests
+  pricing: "Varies by plan"
+  key_benefits:
+    - Simple setup
+  objection_responses: {}
+  offer:
+    goal: book_call
+
+icp:
+  industries:
+    - software
+  company_size: 10-50
+  titles:
+    - Owner
+  geography:
+    - United States
+
+channels:
+  email:
+    enabled: false
+    provider: gmail
+    require_approval: true
+    max_daily_sends: 5
+    follow_ups: false
+  linkedin:
+    enabled: false
+
+daily_workflow:
+  enabled: false
+
+usage:
+  max_daily_claude_percent: 80
+  heartbeat_interval_minutes: 15
+  quiet_hours:
+    start: "22:00"
+    end: "07:00"
+    timezone: America/New_York
+
+compliance:
+  precleared:
+    enabled: false
+    address_source: unknown
+  do_not_contact: []

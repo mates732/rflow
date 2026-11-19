@@ -22,8 +22,10 @@ TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 
 class InstantlyClient:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, config=None, state=None):
         self.api_key = api_key or ""
+        self.config = config
+        self.outreach_state = state
         self.headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -183,6 +185,7 @@ class InstantlyClient:
 
     async def activate_campaign(self, campaign_id: str) -> dict | None:
         """Start a campaign."""
+        await self._check_sending_policy()
         result = await self._request("POST", f"/campaigns/{campaign_id}/activate")
         return result if isinstance(result, dict) else None
 
@@ -275,12 +278,20 @@ class InstantlyClient:
         body: str,
     ) -> dict | None:
         """Send a reply to a lead's email."""
+        await self._check_sending_policy()
         result = await self._request(
             "POST",
             "/emails/reply",
             {"reply_to_uuid": reply_to_uuid, "body": body},
         )
         return result if isinstance(result, dict) else None
+
+    async def _check_sending_policy(self):
+        from sellbird import outreach
+        from sellbird.config import load_config
+        config = self.config if self.config is not None else load_config()
+        if await outreach.transport_required(config, self.outreach_state):
+            raise RuntimeError("Czech outreach forbids remote campaign activation and replies")
 
     # ── Analytics ──
 

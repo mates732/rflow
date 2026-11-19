@@ -87,7 +87,7 @@ async def startup_facts(state, company_id: str, today: date | None = None) -> li
             return None
         try:
             return await lookup(company_id)
-        except Exception:
+        except (ValueError, TypeError, OSError):
             return None
 
     yc = await read("yc_batch")

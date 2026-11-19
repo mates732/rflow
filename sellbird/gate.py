@@ -60,8 +60,7 @@ def _clean_text(raw) -> str:
 
 def _dnc_domain(value: str) -> str:
     domain = value.split(":", 1)[0].strip().strip(".")
-    if domain.startswith("www."):
-        domain = domain[4:]
+    domain = domain.removeprefix("www.")
     try:
         domain = domain.encode("idna").decode("ascii")
     except UnicodeError:
@@ -254,26 +253,12 @@ def pre_send_check(
 # Endings that make "name.ending" a file, not a site. Everything else with a
 # letter ending counts as a link: a planted one can use any of the hundreds
 # of real endings (.ws, .zip, .cfd), so the list of exceptions is the short one.
-_FILE_ENDINGS = frozenset("""
-    js ts pdf png jpg jpeg gif svg webp heic txt csv doc docx xls xlsx ppt pptx key pages
-    json yaml yml toml xml html htm css exe dmg msi bat ini cfg mp3 mp4 wav
-""".split())
+_FILE_ENDINGS = frozenset(["js", "ts", "pdf", "png", "jpg", "jpeg", "gif", "svg", "webp", "heic", "txt", "csv", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "key", "pages", "json", "yaml", "yml", "toml", "xml", "html", "htm", "css", "exe", "dmg", "msi", "bat", "ini", "cfg", "mp3", "mp4", "wav"])
 # A bare "name.ending" with no path or www. is a link when the ending is a
 # real one: any two letters (country codes), or one of these. A path or
 # www. makes anything a link. Prose with a missing space ("here.Then",
 # "approx.half") has neither.
-_KNOWN_ENDINGS = frozenset("""
-    com net org info biz name pro mobi asia tel xxx io ai app dev xyz site online store shop
-    tech cloud page agency studio digital email live life media news blog club world today
-    one link click top icu buzz win bid loan work fun space website host press services
-    solutions company business center group network systems software tools zone works sale
-    deals plus vip best ltd inc llc gmbh zip mov cfd sbs cyou rest bar beauty hair skin
-    love sexy porn casino bet poker game games bio eco green energy solar money cash pay
-    finance capital fund trade market markets exchange loans credit insurance legal law
-    health care clinic dental doctor coach academy school university courses training jobs
-    careers events tickets travel tours hotel homes house realty estate properties land
-    gov edu mil int test example invalid localhost onion
-""".split())
+_KNOWN_ENDINGS = frozenset(["com", "net", "org", "info", "biz", "name", "pro", "mobi", "asia", "tel", "xxx", "io", "ai", "app", "dev", "xyz", "site", "online", "store", "shop", "tech", "cloud", "page", "agency", "studio", "digital", "email", "live", "life", "media", "news", "blog", "club", "world", "today", "one", "link", "click", "top", "icu", "buzz", "win", "bid", "loan", "work", "fun", "space", "website", "host", "press", "services", "solutions", "company", "business", "center", "group", "network", "systems", "software", "tools", "zone", "works", "sale", "deals", "plus", "vip", "best", "ltd", "inc", "llc", "gmbh", "zip", "mov", "cfd", "sbs", "cyou", "rest", "bar", "beauty", "hair", "skin", "love", "sexy", "porn", "casino", "bet", "poker", "game", "games", "bio", "eco", "green", "energy", "solar", "money", "cash", "pay", "finance", "capital", "fund", "trade", "market", "markets", "exchange", "loans", "credit", "insurance", "legal", "law", "health", "care", "clinic", "dental", "doctor", "coach", "academy", "school", "university", "courses", "training", "jobs", "careers", "events", "tickets", "travel", "tours", "hotel", "homes", "house", "realty", "estate", "properties", "land", "gov", "edu", "mil", "int", "test", "example", "invalid", "localhost", "onion"])
 _ENDINGS_RE = "|".join(sorted(_KNOWN_ENDINGS, key=len, reverse=True))
 _ZERO_WIDTH_RE = re.compile("[\u200b-\u200f\u2060\ufeff]")
 _DOT_FORMS_RE = re.compile(r"\s*[\[({]\s*(?:\.|dot)\s*[\])}]\s*", re.IGNORECASE)
@@ -303,7 +288,7 @@ def _normalize(text: str) -> str:
 
 def _host(value: str) -> str:
     h = (value or "").strip().strip(".").lower()
-    return h[4:] if h.startswith("www.") else h
+    return h.removeprefix("www.")
 
 
 def find_links(text: str) -> list[tuple[str, str]]:
@@ -455,7 +440,7 @@ _PAYMENT_RE = re.compile(
 
 def _digits(value: str) -> str:
     digits = re.sub(r"\D", "", value or "")
-    return digits[2:] if digits.startswith("00") else digits
+    return digits.removeprefix("00")
 
 
 def find_phone_numbers(text: str) -> list[str]:

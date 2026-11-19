@@ -4,7 +4,7 @@ Skills are editable Markdown files that give Sellbird foundational sales knowled
 
 ## How Skills Work
 
-When an agent runs, it calls `brain.load_skills_for_agent("agent_name")` which concatenates the relevant skill files and injects them into the prompt. This means you can change Sellbird's behavior by editing these files — no code changes needed.
+When an agent runs, `brain.load_skills_for_agent("agent_name")` injects its configured skills. Unreviewed factual skills are fail-closed and are not injected; customer-facing reply generators use only relevant, current, approved knowledge entries.
 
 ## Skill → Agent Mapping
 
@@ -14,14 +14,14 @@ When an agent runs, it calls `brain.load_skills_for_agent("agent_name")` which c
 | `lead_qualification.md` | x | | | | |
 | `account_navigation.md` | x | | | | |
 | `signal_playbook.md` | x | x | | | |
-| `email_frameworks.md` | | x | | x | |
-| `sales_methodology.md` | | x | x | | |
-| `offer_strategy.md` | | x | x | | |
-| `objection_handling.md` | | | x | | |
+| `email_frameworks.md` | | | | x | |
+| `sales_methodology.md` | | | | | |
+| `offer_strategy.md` | | | | | |
+| `objection_handling.md` | | | | | |
 | `linkedin_outreach.md` | | | | | x |
-| `product_knowledge.md` | x | x | x | x | x |
-| `competitive_intel.md` | | x | x | | |
-| `selling_to_startups.md` | | x* | x* | | |
+| `product_knowledge.md` | blocked | blocked | blocked | blocked | blocked |
+| `competitive_intel.md` | blocked | blocked | blocked | blocked | blocked |
+| `selling_to_startups.md` | | x* | | | |
 
 \* Only for prospects whose company is a startup by its own site's account (the `YC_BACKED` or `ACCELERATOR` signal, or a `FUNDING_ROUND` from the last 18 months), not loaded for everyone.
 
@@ -38,15 +38,31 @@ When an agent runs, it calls `brain.load_skills_for_agent("agent_name")` which c
 - **`objection_handling.md`** — LAARC framework, 4 objection categories with responses
 - **`linkedin_outreach.md`** — Connection sequences, messaging templates, rate limits
 
+## Reviewable Business Knowledge
+
+`communication_knowledge.local.md` is the only file that can be imported as
+reviewable knowledge. The dashboard previews its excerpts; staging creates
+unverified, pending entries, and a human must verify and approve each entry
+before it can be used in customer-facing responses. Editing the source after
+staging invalidates its imported entries until they are reviewed again.
+
+The removed `docs/knowledge_candidates/` documents are not runtime sources and
+cannot be imported. `product_knowledge.md` and `competitive_intel.md` remain
+on disk but are explicitly withheld by `Brain.load_skill()`; creating or
+editing them does not make their claims approved.
+
 ## Auto-Generated Skills
 
-These are created by `sellbird train <url>` and are specific to your product:
+These can be created by `sellbird train <url>` and are specific to your
+product, but generation does not approve their claims and they are not loaded
+into agent prompts:
 
 - **`product_knowledge.md`** — Features, benefits, pricing, use cases, pain points, buying triggers
 - **`competitive_intel.md`** — Battle cards for each competitor, differentiation angles, migration paths
 
 ## Adding or Editing Skills
 
-1. Edit any `.md` file in this directory
-2. Changes take effect on the next heartbeat cycle (no restart needed)
+1. Edit an applicable `.md` file in this directory
+2. Changes take effect on the next requested task (no restart needed); this
+   does not bypass the approval gate for factual product skills
 3. To add a new skill, create the file and add it to the `skill_map` in `sellbird/brain.py`

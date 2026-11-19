@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # System deps (curl needed for the Claude CLI installer)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates \
+    curl ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -26,14 +26,15 @@ ARG SELLBIRD_GID=1000
 RUN test "$SELLBIRD_UID" -gt 0 && test "$SELLBIRD_GID" -gt 0 \
     && groupadd --gid "$SELLBIRD_GID" sellbird \
     && useradd --create-home --uid "$SELLBIRD_UID" --gid "$SELLBIRD_GID" sellbird \
-    && mkdir -p /app/data \
-    && chown -R sellbird:sellbird /app /ms-playwright
+    && mkdir -p /app/data /home/sellbird/.claude \
+    && chown -R sellbird:sellbird /app /ms-playwright /home/sellbird/.claude
 
 # Copy project (config/prompts are typically bind-mounted over these at runtime)
 COPY --chown=sellbird:sellbird sellbird/ sellbird/
 COPY --chown=sellbird:sellbird prompts/ prompts/
 COPY --chown=sellbird:sellbird skills/ skills/
-COPY --chown=sellbird:sellbird sellbird.yaml .
+COPY deploy/rflow/entrypoint.py /usr/local/bin/rflow-entrypoint.py
+RUN chmod 0555 /usr/local/bin/rflow-entrypoint.py
 
 USER sellbird
 ENV PATH="/home/sellbird/.local/bin:${PATH}"
@@ -54,7 +55,6 @@ HEALTHCHECK --interval=1m --timeout=10s --start-period=1m --retries=3 \
   CMD python -c "import socket; socket.create_connection(('127.0.0.1', 5555), timeout=5).close()"
 
 # WebUI first: `docker run` serves the dashboard; it starts/stops the
-# heartbeat loop itself. Any arguments replace the default command, so
-# `docker compose run --rm sellbird setup` runs the setup wizard.
-ENTRYPOINT ["python", "-m", "sellbird"]
-CMD ["dashboard"]
+# heartbeat loop itself. Any arguments replace the default command.
+ENTRYPOINT ["python", "/usr/local/bin/rflow-entrypoint.py"]
+CMD ["python", "-m", "sellbird.cli", "dashboard"]

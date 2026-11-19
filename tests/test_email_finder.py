@@ -1,24 +1,24 @@
 """Tests for the pattern-first email pipeline."""
 
+import logging
 import os
 import tempfile
 
 import pytest
 import pytest_asyncio
 
-from sellbird.state import StateManager
 from sellbird.integrations import email_finder as ef
 from sellbird.integrations.email_finder import (
-    EmailResult,
+    _status_from_verdict,
+    _translate_hunter_pattern,
     build_email,
     classify_mx,
     derive_pattern,
     find_email,
     generate_patterns,
     infer_pattern_from_email,
-    _status_from_verdict,
-    _translate_hunter_pattern,
 )
+from sellbird.state import StateManager
 
 
 @pytest_asyncio.fixture
@@ -66,6 +66,81 @@ def test_translate_hunter_pattern():
     assert _translate_hunter_pattern("{unknown}") is None
 
 
+@pytest.mark.asyncio
+async def test_verify_reoon_uses_power_endpoint_and_maps_safe_verdict(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {"status": "safe", "is_catch_all": False}
+
+    class Client:
+        def __init__(self, *, timeout):
+            assert timeout == ef.API_TIMEOUT
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, *, params):
+            calls.append((url, params))
+            return Response()
+
+    monkeypatch.setattr(ef.httpx, "AsyncClient", Client)
+    verdict = await ef.verify_reoon("candidate@example.test", "fictional-key")
+    assert verdict == {
+        "status": "safe", "catch_all": False,
+    }
+    assert _status_from_verdict(verdict) == "verified"
+    assert calls == [(
+        "https://emailverifier.reoon.com/api/v1/verify",
+        {"email": "candidate@example.test", "key": "fictional-key", "mode": "power"},
+    )]
+
+
+@pytest.mark.asyncio
+async def test_verify_reoon_failure_log_excludes_email_and_api_key(monkeypatch, caplog):
+    candidate = "candidate@example.test"
+    api_key = "fictional-secret"
+
+    class Client:
+        def __init__(self, *, timeout):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, url, *, params):
+            raise ef.httpx.ConnectError(f"request failed for {candidate} with {api_key}")
+
+    monkeypatch.setattr(ef.httpx, "AsyncClient", Client)
+    caplog.set_level(logging.DEBUG, logger="sellbird.integrations.email_finder")
+    assert await ef.verify_reoon(candidate, api_key) is None
+    assert candidate not in caplog.text
+    assert api_key not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_httpx_reoon_request_log_hides_query_without_hiding_other_requests(caplog):
+    candidate, api_key = "candidate@example.test", "fictional-secret"
+    caplog.set_level(logging.INFO, logger="httpx")
+    transport = ef.httpx.MockTransport(lambda request: ef.httpx.Response(200, json={"status": "safe"}))
+    async with ef.httpx.AsyncClient(transport=transport) as client:
+        await client.get("https://emailverifier.reoon.com/api/v1/verify",
+                         params={"email": candidate, "key": api_key})
+        await client.get("https://example.test/other", params={"visible": "yes"})
+    assert "emailverifier.reoon.com/api/v1/verify" in caplog.text
+    assert candidate not in caplog.text and api_key not in caplog.text
+    assert "visible=yes" in caplog.text
+
+
 # ── MX classification ──
 
 
@@ -109,7 +184,7 @@ async def test_derive_pattern_uses_cache(state):
     await state.save_email_pattern(
         "acme.com", pattern="{fi}{l}", source="scraped_mailto", confidence=0.85
     )
-    pattern, source, conf = await derive_pattern("acme.com", state=state)
+    pattern, source, _conf = await derive_pattern("acme.com", state=state)
     assert pattern == "{fi}{l}"
     assert source == "scraped_mailto"
 

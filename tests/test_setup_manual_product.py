@@ -6,7 +6,7 @@ import asyncio
 
 import yaml
 
-import sellbird.setup as setup
+from sellbird import setup
 
 SHIPPED = {
     "persona": {"name": "Alex", "company": "Your Company", "email": "alex@yourcompany.com",

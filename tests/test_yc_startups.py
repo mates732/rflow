@@ -30,6 +30,9 @@ async def state():
         yield sm
 
 
+
+
+
 # ── reading it off their own site ──
 
 
@@ -73,7 +76,7 @@ def test_the_signal_is_in_the_catalog_and_starts_proposed():
 async def test_the_profile_collector_records_it(state):
     await seed_signal_catalog(state)
     await state.set_signal_status("YC_BACKED", "confirmed")
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(None)
     c.confirmed, c.site_names, c.state = await state.confirmed_signal_codes(), {}, state
 
     pages = {"acme.com": "<h1>Acme</h1><p>Acme (YC W24) builds billing.</p>",
@@ -136,14 +139,14 @@ def test_startup_databases_and_press_are_not_prospects(domain):
 
 def test_cli_estimate_with_the_preset(tmp_path, monkeypatch, capsys):
     import argparse
-    import asyncio
-    from sellbird import cli
+
     import sellbird.config as config_mod
     import sellbird.state as state_mod
+    from sellbird import cli
     real = state_mod.StateManager
     monkeypatch.setattr(state_mod, "StateManager", lambda *a, **k: real(str(tmp_path / "c.db")))
     monkeypatch.setattr(config_mod, "load_config", lambda *a, **k: _config())
-    monkeypatch.setattr(config_mod, "load_env", lambda: SimpleNamespace(model_dump=lambda: {}))
+    monkeypatch.setattr(config_mod, "load_env", lambda: SimpleNamespace(model_dump=dict))
     args = argparse.Namespace(providers=False, provider="serper", city="", depth=30, limit=100,
                               max_spend=1.0, estimate=True, preset="yc")
     cli.cmd_discover(args)
@@ -201,7 +204,8 @@ async def _yc_company(state, backed: bool):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backed", [True, False])
-async def test_the_writer_uses_the_skill_for_yc_startups_only(state, backed):
+async def test_the_writer_uses_the_skill_for_yc_startups_only(
+        state, backed, approved_product_knowledge):
     from sellbird.agents.writer import Writer
     await seed_signal_catalog(state)
     prospect = await _yc_company(state, backed)
@@ -233,14 +237,14 @@ async def test_the_reply_handler_uses_it_too(state, backed):
     handler = Handler(brain=brain, state=state, config=Cfg(), env=Env())
     convo = Conversation(id="c", prospect_id=prospect.id,
                          thread=[Message(sender="prospect", content="What does it cost?")])
-    await handler._generate_response("question", "What does it cost?", prospect, convo)
-    assert ("SELLING TO STARTUP FOUNDERS" in brain.prompts[0]) is backed
+    response = await handler._generate_response("question", "What does it cost?", prospect, convo)
+    assert response == ""
+    assert brain.prompts == []
 
 
 def test_the_dashboard_estimate_takes_the_preset(monkeypatch):
-    import sellbird.dashboard as dash
-    from tests.test_dashboard_signals import client as _client  # noqa: F401
     import sellbird.config as config_mod
+    import sellbird.dashboard as dash
     monkeypatch.setattr(config_mod, "load_config", lambda *a, **k: _config())
     queries = dash._discovery_queries({"provider": "serper", "preset": "yc"}, _config())
     assert all('"backed by Y Combinator"' in q.term for q in queries)
@@ -279,7 +283,7 @@ def test_real_ways_sites_mention_yc_without_being_backed(html):
 async def test_the_about_page_is_checked_when_the_homepage_is_silent(state):
     await seed_signal_catalog(state)
     await state.set_signal_status("YC_BACKED", "confirmed")
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(state)
     c.confirmed, c.site_names, c.state = await state.confirmed_signal_codes(), {}, state
     fetched = []
 
@@ -330,7 +334,7 @@ async def test_profiling_doesnt_overwrite_yc_evidence_with_not_stated(state):
     cid = await state.add_company(Company(name="Acme", domain="acme.com"))
     await state.add_observation(company_id=cid, signal_code="YC_BACKED", collector="discover",
                                 value_num=1, confidence=0.7, evidence_url="https://acme.com/blog/raise")
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(state)
     c.confirmed, c.site_names, c.state = await state.confirmed_signal_codes(), {}, state
 
     async def resolve(self, domain):
@@ -413,7 +417,7 @@ async def test_a_wrong_yes_from_profiling_is_undone_by_the_next_profile(state):
     cid = await state.add_company(Company(name="Vendor", domain="vendor.com"))
     await state.add_observation(company_id=cid, signal_code="YC_BACKED", collector="profile",
                                 value_num=1, observed_at="2026-01-01T00:00:00")
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(state)
     c.confirmed, c.site_names, c.state = await state.confirmed_signal_codes(), {}, state
 
     async def resolve(self, domain):
@@ -431,7 +435,7 @@ async def test_a_wrong_yes_from_profiling_is_undone_by_the_next_profile(state):
 
 @pytest.mark.asyncio
 async def test_ycs_own_domains_are_never_profiled(state):
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(state)
     c.confirmed, c.site_names, c.state = {"YC_BACKED", "TECH_STACK"}, {}, state
     fetched = []
 
@@ -445,7 +449,8 @@ async def test_ycs_own_domains_are_never_profiled(state):
 
 
 @pytest.mark.asyncio
-async def test_a_mixed_batch_doesnt_get_founder_framing(state):
+async def test_a_mixed_batch_doesnt_get_founder_framing(
+        state, approved_product_knowledge):
     from sellbird.agents.writer import Writer
     await seed_signal_catalog(state)
     yc = await _yc_company(state, True)

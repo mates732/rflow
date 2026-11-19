@@ -167,7 +167,7 @@ def check_domain_age(domain: str) -> Check:
         r = httpx.get(f"https://rdap.org/domain/{domain}", timeout=15, follow_redirects=True)
         r.raise_for_status()
         events = r.json().get("events", [])
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         return Check("Domain age", INFO, f"Couldn't look up registration date ({type(e).__name__}).")
     registered = next((e.get("eventDate") for e in events if e.get("eventAction") == "registration"), None)
     if not registered:

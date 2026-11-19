@@ -83,8 +83,7 @@ def _local(now: datetime, zone: str) -> datetime:
 def _format(day: datetime, at: time) -> str:
     # No %-d / %-I: those are not portable to Windows.
     clock = at.strftime("%I:%M %p")
-    if clock.startswith("0"):
-        clock = clock[1:]
+    clock = clock.removeprefix("0")
     return f"{day:%A}, {day:%B} {day.day} at {clock}"
 
 

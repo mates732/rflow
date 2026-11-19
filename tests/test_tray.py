@@ -27,14 +27,11 @@ class FakeDashboard:
             return httpx.Response(200, json={"instance": self.instance})
         if request.headers.get("authorization") != f"Bearer {self.token}":
             return httpx.Response(401, json={"error": "unauthorized"})
-        if path == "/api/sellbird/status":
-            return httpx.Response(200, json={"running": self.running, "sending_paused": self.paused})
-        if path == "/api/sellbird/start":
-            self.running = True
-            return httpx.Response(200, json={"success": True})
-        if path == "/api/sellbird/stop":
-            self.running = False
-            return httpx.Response(200, json={"success": True})
+        if path == "/api/system/status":
+            return httpx.Response(200, json={
+                "sending": {"reason": self.paused},
+                "pause_all": {"paused": False},
+            })
         if path == "/api/sending/pause":
             self.paused = "paused from dashboard"
             return httpx.Response(200, json={"success": True})
@@ -63,11 +60,10 @@ def _publish(data, instance="abc"):
 
 
 def test_no_dashboard_means_stopped_and_nothing_is_sent(setup):
-    data, fake, c, opened, _ = setup
+    _data, fake, c, opened, _ = setup
     assert c.status().dashboard == "stopped"
     assert fake.requests == []
     assert c.open_dashboard() is False and opened == []
-    assert c.start_loop() == tray.NOT_RUNNING
 
 
 def test_another_program_on_the_port_never_gets_the_token(setup):
@@ -78,7 +74,7 @@ def test_another_program_on_the_port_never_gets_the_token(setup):
 
 
 def test_it_starts_the_dashboard_and_waits_for_it(setup, monkeypatch):
-    data, fake, c, _, launched = setup
+    data, _fake, c, _, launched = setup
     clock = iter(range(1000))
     monkeypatch.setattr(c, "_clock", lambda: next(clock))
     c._launcher = lambda argv, log: (launched.append((argv, log)), _publish(data))
@@ -91,28 +87,29 @@ def test_it_starts_the_dashboard_and_waits_for_it(setup, monkeypatch):
 
 
 def test_it_says_so_when_the_dashboard_never_answers(setup, monkeypatch):
-    data, fake, c, _, launched = setup
+    _data, _fake, c, _, _launched = setup
     clock = iter(range(0, 1000, 5))
     monkeypatch.setattr(c, "_clock", lambda: next(clock))
     assert "didn't answer" in c.start_dashboard()
 
 
-def test_the_menu_follows_the_loop_and_sending(setup):
+def test_the_menu_reports_r_flow_and_sending_without_agent_controls(setup):
     data, fake, c, _, _ = setup
     _publish(data)
     status = c.status()
-    assert (status.dashboard, status.loop) == ("running", "stopped")
+    assert status.dashboard == "running"
     labels = [r.label for r in tray.menu_items(status, False)]
-    assert "Start Sellbird" in labels and "Pause sending" in labels
+    assert "Open dashboard" in labels and "Pause sending" in labels
+    assert labels[0].startswith("R Flow:")
+    assert not any(label in ("Start Sellbird", "Stop Sellbird") for label in labels)
 
-    assert c.start_loop() == "Sellbird started."
     assert c.pause_sending() == "Sending is paused."
     status = c.status()
     assert tray.state_label(status) == "running, sending paused"
     assert tray.icon_state(status) == "paused"
     labels = [r.label for r in tray.menu_items(status, True)]
-    assert "Stop Sellbird" in labels and "Resume sending" in labels
-    assert c.resume_sending() == "Sending resumed." and c.stop_loop() == "Sellbird stopped."
+    assert "Resume sending" in labels
+    assert c.resume_sending() == "Sending resumed."
     posts = [r for r in fake.requests if r.method == "POST"]
     assert all(r.headers["authorization"] == f"Bearer {fake.token}" for r in posts)
 
@@ -124,7 +121,7 @@ def test_a_rejected_token_reads_as_signed_out(setup):
     status = c.status()
     assert status.error == tray.SIGNED_OUT and tray.state_label(status) == "signed out"
     rows = {r.action: r for r in tray.menu_items(status, False)}
-    assert not rows["start_loop"].enabled and rows["open"].enabled
+    assert rows["open"].enabled
 
 
 def test_open_hands_the_link_to_the_browser_only(setup, capsys):
@@ -144,7 +141,7 @@ def test_the_port_is_remembered(tmp_path):
     assert tray.resolve_port(tmp_path, None) == tray.DEFAULT_PORT
 
 
-def test_actions_run_off_the_menu_thread_and_refresh(setup):
+def test_sending_action_runs_off_the_menu_thread_and_refreshes(setup):
     data, fake, c, _, _ = setup
     _publish(data)
     ran = []
@@ -158,10 +155,10 @@ def test_actions_run_off_the_menu_thread_and_refresh(setup):
                        ui=lambda fn: None)
     app.refresh()
     items = app.menu_items()
-    start = next(i for i in items if i.label == "Start Sellbird")
-    start.action(None, start)
-    assert fake.running and ran
-    assert any(i.label == "Stop Sellbird" for i in app.menu_items())
+    pause = next(i for i in items if i.label == "Pause sending")
+    pause.action(None, pause)
+    assert fake.paused and ran
+    assert any(i.label == "Resume sending" for i in app.menu_items())
 
 
 def test_no_tray_without_pystray(tmp_path, monkeypatch):
@@ -178,12 +175,27 @@ def test_no_tray_without_pystray(tmp_path, monkeypatch):
 
 
 def test_status_prints_no_link_or_token(setup, capsys):
-    data, fake, c, _, _ = setup
+    data, fake, _c, _, _ = setup
     _publish(data)
     cmd_tray(argparse.Namespace(status=True, port=5600), data_dir=data,
              transport=httpx.MockTransport(fake.handler))
     out = capsys.readouterr().out
-    assert "Sellbird: stopped" in out and fake.token not in out and "http" not in out
+    assert "R Flow: running" in out and fake.token not in out and "http" not in out
+
+
+def test_tray_process_lock_prevents_duplicate_instances(tmp_path):
+    from sellbird.pidfile import hold_process_lock, release_process_lock
+
+    path = tmp_path / "tray.lock"
+    first = hold_process_lock(path)
+    assert first is not None
+    try:
+        assert hold_process_lock(path) is None
+    finally:
+        release_process_lock(first)
+    second = hold_process_lock(path)
+    assert second is not None
+    release_process_lock(second)
 
 
 @pytest.mark.skipif(__import__("sys").platform == "win32", reason="POSIX modes")

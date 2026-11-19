@@ -113,6 +113,31 @@ def test_parse_message_preserves_decoded_reply():
     assert message.thread_ref == "thread-1"
 
 
+def test_parse_message_flags_nested_attachment_without_reading_it():
+    message = GmailProvider._parse_message({
+        "id": "message-1",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "owner@example.test"},
+                {"name": "To", "value": "team@example.test"},
+            ],
+            "mimeType": "multipart/mixed",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": "SGVsbG8="}},
+                {
+                    "filename": "details.pdf",
+                    "mimeType": "application/pdf",
+                    "body": {"attachmentId": "attachment-1"},
+                },
+            ],
+        },
+    })
+
+    assert message is not None
+    assert message.body == "Hello"
+    assert message.has_attachments
+
+
 @pytest.mark.parametrize("headers", [
     ["not a header", {"name": "Content-Type", "value": "text/plain; charset=iso-8859-1"}],
     [{"name": None, "value": 3}, {"name": "Content-Type", "value": "text/plain; charset=iso-8859-1"}],
@@ -123,6 +148,7 @@ def test_malformed_part_headers_never_lose_the_reply(headers):
     """An unsubscribe must survive odd headers: before #58 nothing here could
     fail, so a failure must not turn into an empty body."""
     import base64
+
     from sellbird.integrations.gmail import GmailProvider
     raw = "Please unsubscribe me. Merci, très bien.".encode("iso-8859-1")
     part = {"mimeType": "text/plain", "headers": headers,

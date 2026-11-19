@@ -93,7 +93,7 @@ async def test_repeated_page_token_fails_closed():
 
 @pytest.mark.asyncio
 async def test_page_bound_does_not_return_a_partial_inbox(monkeypatch):
-    import sellbird.integrations.gmail as gmail
+    from sellbird.integrations import gmail
     monkeypatch.setattr(gmail, 'MAX_INBOX_PAGES', 2, raising=False)
     with pytest.raises(RuntimeError, match='partial'):
         await provider([{'nextPageToken': 'one'}, {'nextPageToken': 'two'}]).get_replies()
@@ -113,7 +113,8 @@ async def test_message_repeated_across_pages_is_read_once():
 @pytest.mark.parametrize('status,body', [(503, '{}'), (200, 'not json'), (200, 'null')])
 async def test_http_failures_do_not_become_an_empty_inbox(monkeypatch, status, body):
     import httpx
-    import sellbird.integrations.gmail as gmail
+
+    from sellbird.integrations import gmail
     client = httpx.AsyncClient
     transport = httpx.MockTransport(lambda request: httpx.Response(status, text=body))
     monkeypatch.setattr(gmail.httpx, 'AsyncClient',
@@ -188,7 +189,8 @@ async def test_a_garbled_token_answer_is_no_token_not_a_crash(monkeypatch, expir
     """It raised out of the send, so the sender recorded 'maybe sent' for an
     email that never left."""
     import httpx
-    import sellbird.integrations.gmail as gmail
+
+    from sellbird.integrations import gmail
     body = 'not json' if expires_in == '3600' else {'access_token': 't', 'expires_in': expires_in}
     transport = httpx.MockTransport(lambda r: httpx.Response(200, **(
         {'text': body} if isinstance(body, str) else {'json': body})))

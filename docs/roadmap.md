@@ -2,7 +2,15 @@
 
 ## Roadmap
 
-**Done:** heartbeat loop · observation data model with governed vocabulary · user-confirmed signal catalog · cohort builder · discovery provider menu with cost estimates · free HTTP profiler with agency detection · pattern-first email finding with honest status · native mail providers (Gmail API, Microsoft 365 via Graph, SMTP+IMAP) · outbox approval ladder · deterministic pre-send gate · bounce detection and kill switch · reply handling with intent classification · subscription quota tracking · website trainer · web dashboard · CSV export
+**Preserved from Sellbird:** observation data model with governed vocabulary ·
+user-confirmed signal catalog · cohort builder · discovery provider menu with
+cost estimates · free HTTP profiler with agency detection · pattern-first
+email finding with honest status · native mail providers (Gmail API, Microsoft
+365 via Graph, SMTP+IMAP) · Outbox approval ladder · deterministic pre-send
+gate · bounce detection and kill switch · reply handling with intent
+classification · subscription quota tracking · website trainer · web
+dashboard · CSV export. The legacy heartbeat is retired from R Flow runtime;
+work is operator-started.
 
 **Next:** people enrichment from public registries · consent-gated voice callbacks · calendar integration for auto-booking · scheduled re-observation so signal *changes* trigger outreach · multi-product support
 

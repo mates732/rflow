@@ -269,9 +269,19 @@ class SequenceBrain:
 
 def sequence_writer(steps):
     from sellbird.agents.writer import Writer
+
+    class EmptyKnowledgeState:
+        async def list_knowledge_entries(self, approved_only=False):
+            return []
+
     writer = Writer.__new__(Writer)
+    writer.state = EmptyKnowledgeState()
     writer.brain = SequenceBrain(steps)
     writer.skills = ""
+    async def approved_knowledge():
+        return "Fictional approved product information for this prompt-only test."
+
+    writer._approved_product_knowledge = approved_knowledge
     writer.config = SimpleNamespace(
         product=SimpleNamespace(name="P", description="D", key_benefits=[], pricing=""),
         persona=SimpleNamespace(name="S", company="C", role="R", tone="t"),

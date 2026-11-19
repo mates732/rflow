@@ -6,17 +6,28 @@ follow-ups' scheduled times still arrive; without spacing, approving late
 sends the whole sequence at once, or step 2 before step 1.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
+import pytest_asyncio
 
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_campaign, seed_prospect, state,
+from sellbird.operator_center import set_automation
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_campaign,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 
 def _now():
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def enable_followups_for_legacy_scenarios(state):
+    await set_automation(state, "follow_up_automation", True)
 
 
 @pytest.mark.asyncio
@@ -41,23 +52,23 @@ async def test_approving_a_week_late_sends_step_one_only(state):
 @pytest.mark.asyncio
 async def test_a_follow_up_whose_first_email_never_went_out_waits(state):
     pid = await seed_prospect(state, status="queued")
-    await state.add_outbox_item(
-        prospect_id=pid, to_email="jane@acme.com", subject="s1", body="One. Question?",
-        send_at=(_now() + timedelta(days=1)).isoformat(), status="approved",
-        campaign_id="c1", step=1)
-    await state.add_outbox_item(
-        prospect_id=pid, to_email="jane@acme.com", subject="s2", body="Two. Question?",
-        send_at=(_now() - timedelta(minutes=1)).isoformat(), status="approved",
-        campaign_id="c1", step=2)
+    await _sequence(state, pid, 1, "approved", _now() + timedelta(days=1))
+    await _sequence(state, pid, 2, "approved", _now() - timedelta(minutes=1))
     provider = FakeProvider()
     await make_sender(state, provider)._drain_due()
     assert provider.sent == []
 
 
 async def _sequence(state, pid, step, status, send_at, campaign="c1", to="jane@acme.com"):
-    return await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email=to, subject=f"s{step}", body=f"Step {step}. Question?",
-        send_at=send_at.isoformat(), status=status, campaign_id=campaign, step=step)
+        send_at=send_at.isoformat(),
+        status="pending_review" if status == "approved" else status,
+        campaign_id=campaign, step=step)
+    if status == "approved":
+        assert item_id
+        assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 async def _sent(state, item_id, at):
@@ -127,9 +138,11 @@ async def test_a_page_of_waiting_follow_ups_never_holds_up_a_reply_or_new_email(
             await _sent(state, one, _now() - timedelta(hours=1))
         await _sequence(state, pid, 2, "approved", _now() - timedelta(days=6), to=f"p{n}@acme.com")
     warm = await seed_prospect(state, email="bob@beta.com", status="replied")
-    await state.add_outbox_item(
+    reply_id = await state.add_outbox_item(
         prospect_id=warm, to_email="bob@beta.com", subject="Re: hi", body="Tuesday works.",
-        send_at=_now().isoformat(), status="approved", kind="reply")
+        send_at=_now().isoformat(), status="pending_review", kind="reply")
+    assert reply_id
+    assert await state.approve_outbox(reply_id) == 1
     fresh = await seed_prospect(state, email="ann@gamma.com", status="queued")
     await _sequence(state, fresh, 1, "approved", _now() - timedelta(minutes=1),
                     campaign="c2", to="ann@gamma.com")
@@ -159,3 +172,13 @@ async def test_follow_ups_are_staged_unless_turned_off(state):
     await make_sender(state, FakeProvider())._run_native()
     steps = sorted(i["step"] for i in await state.get_outbox(status="pending_review"))
     assert steps == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_automation_defaults_off(state):
+    await set_automation(state, "follow_up_automation", False)
+    pid = await seed_prospect(state)
+    await seed_campaign(state, [pid])
+    await make_sender(state, FakeProvider())._run_native()
+    steps = sorted(i["step"] for i in await state.get_outbox(status="pending_review"))
+    assert steps == [1]

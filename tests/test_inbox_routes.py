@@ -10,15 +10,14 @@ from sellbird import inbox_routes
 from sellbird.dashboard_auth import load_or_create_token
 from sellbird.mailboxes import MailboxStore
 from sellbird.models.campaign import Campaign, EmailStep
-
-from tests.test_mailboxes import add_inbox, boxes  # noqa: F401  (boxes is a fixture)
+from tests.test_mailboxes import add_inbox, boxes  # noqa: F401
 from tests.test_outbox_native import Cfg, Env
 
 ORIGIN = "http://127.0.0.1:5555"
 
 
 @pytest.fixture
-def env(tmp_path, monkeypatch, boxes):  # noqa: F811
+def env(tmp_path, monkeypatch, boxes):
     (tmp_path / "data").mkdir()
     db = tmp_path / "data" / "sellbird.db"
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
@@ -108,7 +107,9 @@ def test_a_campaign_picks_its_inboxes(env):
 
 def test_the_mcp_tools_list_and_pause_with_the_agents_token(env, tmp_path):
     import json
+
     import httpx
+
     from sellbird import dashboard_instance, mcp_server
 
     data = tmp_path / "data"

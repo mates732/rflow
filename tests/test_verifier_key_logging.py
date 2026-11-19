@@ -13,7 +13,6 @@ import httpx
 import pytest
 
 import sellbird.integrations.email_finder as ef
-import sellbird.main  # noqa: F401  (configures logging, including the httpx loggers)
 
 KEY = "sk-test-FAKEKEY-0123456789"
 

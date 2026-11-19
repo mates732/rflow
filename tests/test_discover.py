@@ -9,8 +9,8 @@ anyone, and that directories never make it in.
 import asyncio
 import json
 import os
-from contextlib import closing
 import tempfile
+from contextlib import closing
 
 import httpx
 import pytest
@@ -197,6 +197,29 @@ async def test_kill_switch_stops_between_batches(state, config, register):
     q = [D.DiscoveryQuery(term="roofer", location="Denver")]
     report = await D.run_discovery(state, config, "fake", q)
     assert report.stopped == "paused"
+    assert fake.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_total_result_limit_spans_queries_and_caps_oversized_provider_batches(state, config, register):
+    fake = register(FakeProvider([
+        [biz(name="One", domain="one.example"), biz(name="Two", domain="two.example")],
+        [biz(name="Three", domain="three.example"), biz(name="Four", domain="four.example")],
+        [biz(name="Five", domain="five.example")],
+    ]))
+    queries = [D.DiscoveryQuery(term="service", limit=20) for _ in range(3)]
+    report = await D.run_discovery(state, config, "fake", queries, max_results=3)
+    assert report.found == 3
+    assert report.new_companies == 3
+    assert fake.calls == 2
+    assert report.stopped == "total result limit reached"
+
+
+@pytest.mark.asyncio
+async def test_total_result_limit_must_be_positive(state, config, register):
+    fake = register(FakeProvider([]))
+    with pytest.raises(ValueError, match="Total result limit"):
+        await D.run_discovery(state, config, "fake", [D.DiscoveryQuery(term="service")], max_results=0)
     assert fake.calls == 0
 
 
@@ -876,8 +899,8 @@ def test_missing_keys_flags_template_placeholders_not_real_keys(value, missing):
 @pytest.mark.asyncio
 async def test_queries_ran_reports_what_actually_executed(state, config,
                                                           register):
-    fake = register(FakeProvider([[biz(domain="a.com")],
-                                  [biz(domain="b.com")]]))
+    register(FakeProvider([[biz(domain="a.com")],
+                           [biz(domain="b.com")]]))
     report = await D.run_discovery(state, config, "fake", [
         D.DiscoveryQuery(term="roofer", location="Denver"),
         D.DiscoveryQuery(term="roofer", location="Aurora"),
@@ -885,6 +908,8 @@ async def test_queries_ran_reports_what_actually_executed(state, config,
     assert report.queries == 2
     assert report.queries_ran == 2
     assert report.as_dict()["queries_ran"] == 2
+    run = await state.get_run(report.run_id)
+    assert json.loads(run["params_json"])["usage"]["provider_queries"] == 2
 
 
 @pytest.mark.asyncio
@@ -1195,6 +1220,14 @@ async def test_osm_maps_the_trades_it_does_know():
     assert provider._tags("Residential roofing") == ["craft=roofer", "shop=roofing"]
     assert provider._tags("Emergency plumber") == ["craft=plumber"]
     assert provider._tags("cosmetic dentist") == ["amenity=dentist"]
+    assert provider._tags("zubní ordinace") == ["amenity=dentist"]
+    assert provider._tags("stomatologické centrum") == ["amenity=dentist"]
+    assert provider._tags("fyzioterapie") == ["healthcare=physiotherapist"]
+    assert provider._tags("veterinární ordinace") == ["amenity=veterinary"]
+    assert provider._tags("autoservis") == ["shop=car_repair"]
+    assert provider._tags("realitní kancelář") == ["office=estate_agent"]
+    assert provider._tags("kosmetická klinika") == ["shop=beauty"]
+    assert provider._tags("soukromá lékařská klinika") == ["amenity=clinic"]
     assert provider._tags("B2B SaaS") == []
 
 
@@ -1591,8 +1624,9 @@ async def test_serper_caps_request_and_estimate():
 
 @pytest.mark.asyncio
 async def test_scout_serper_caps_request(monkeypatch):
-    from sellbird.agents.scout import Scout
     from types import SimpleNamespace
+
+    from sellbird.agents.scout import Scout
     requests = []
     async def fetch(url, **kwargs):
         requests.append(kwargs["json_body"])
@@ -1615,7 +1649,8 @@ async def test_failed_attempt_is_not_a_successful_query(state, config, register)
 
 @pytest.mark.parametrize("attempted,succeeded", [(0, 0), (2, 0), (2, 1), (1, 1)])
 def test_cli_exit_tracks_successful_queries(monkeypatch, config, attempted, succeeded):
-    from sellbird import config as cfg, pipeline
+    from sellbird import config as cfg
+    from sellbird import pipeline
     _fake_env(monkeypatch, serper_api_key="fixture")
     monkeypatch.setattr(cfg, "load_config", lambda: config)
     async def init_db(self):
@@ -1725,6 +1760,13 @@ async def test_scavio_maps_resolves_coordinates_in_run(state, config, register, 
         return queries
     monkeypatch.setattr(D, "resolve_coordinates", resolve)
     await D.run_discovery(state, config, provider.key, [D.DiscoveryQuery(term="roofer")], dry_run=True)
+    assert resolved == [], "An estimate must not geocode or write settings"
+    from sellbird.config import EnvConfig
+    monkeypatch.setattr("sellbird.config.load_env", lambda: EnvConfig(scavio_api_key="fixture"))
+    async def fetch(*args):
+        return []
+    monkeypatch.setattr(provider, "fetch", fetch)
+    await D.run_discovery(state, config, provider.key, [D.DiscoveryQuery(term="roofer")])
     assert len(resolved) == 1
 
 

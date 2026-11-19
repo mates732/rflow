@@ -4,25 +4,27 @@ stop-on-reply, bounces, and the kill switch."""
 import json
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from copy import deepcopy
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 
 from sellbird.gate import pre_send_check
-from sellbird.models.campaign import Campaign, EmailStep
-from sellbird.models.prospect import Prospect
-from sellbird.state import StateManager
 from sellbird.integrations.mail_provider import (
     InboundMessage,
     MailProvider,
     SendResult,
     looks_like_bounce,
 )
+from sellbird.models.campaign import Campaign, EmailStep
+from sellbird.models.prospect import Prospect
+from sellbird.state import StateManager
 
 
 def _now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 @pytest_asyncio.fixture
@@ -72,6 +74,8 @@ class Cfg:
             enabled = True
             provider = "smtp"
             max_daily_sends = 50
+            max_hourly_sends = 60
+            min_send_interval_minutes = 0
             send_to_risky = False
             require_approval = True
             max_bounce_rate = 0.05
@@ -84,9 +88,26 @@ class Env:
     instantly_api_key = ""
 
 
+def _config_instance():
+    def namespace(template):
+        return SimpleNamespace(**deepcopy({
+            key: value for key, value in vars(template).items()
+            if not key.startswith("__")
+        }))
+
+    return SimpleNamespace(
+        persona=namespace(Cfg.persona),
+        product=namespace(Cfg.product),
+        channels=SimpleNamespace(
+            email=namespace(Cfg.channels.email),
+            linkedin=namespace(Cfg.channels.linkedin),
+        ),
+    )
+
+
 def make_sender(state, provider, require_approval=True):
     from sellbird.agents.sender import Sender
-    cfg = Cfg()
+    cfg = _config_instance()
     cfg.channels.email.require_approval = require_approval
     sender = Sender(brain=None, state=state, config=cfg, env=Env())
     sender.provider = provider  # override registry lookup
@@ -112,9 +133,29 @@ class StubBrain:
 
 def make_handler(state, provider, intent="question"):
     from sellbird.agents.handler import Handler
-    handler = Handler(brain=StubBrain(intent=intent), state=state, config=Cfg(), env=Env())
+    handler = Handler(brain=StubBrain(intent=intent), state=state,
+                      config=_config_instance(), env=Env())
     handler.provider = provider
     return handler
+
+
+@pytest.mark.asyncio
+async def test_sales_handoff_acknowledgement_stays_pending_review_on_autopilot(state):
+    await seed_prospect(state, email="lead@example.test", status="contacted")
+    provider = FakeProvider()
+    handler = make_handler(state, provider)
+    handler.config.channels.email.require_approval = False
+
+    await handler._process_reply(
+        "lead@example.test", "What does it cost?", "handoff-reply-1",
+        reply_meta={"mailbox_id": "mailbox-1"},
+    )
+
+    [item] = await state.get_outbox()
+    assert item["status"] == "pending_review"
+    assert item["approved_by"] == ""
+    assert "unverified estimate" in item["body"]
+    assert provider.sent == []
 
 
 async def seed_prospect(state, email="jane@acme.com", status="new", estatus="verified"):
@@ -136,6 +177,107 @@ async def seed_campaign(state, prospect_ids):
     )
     campaign.id = await state.add_campaign(campaign)
     return campaign
+
+
+@pytest.mark.asyncio
+async def test_inbound_reference_links_the_exact_sent_conversation(state):
+    from sellbird.integrations.mail_provider import InboundMessage
+    from sellbird.models.conversation import Conversation, Message
+
+    prospect_id = await seed_prospect(state, email="reply@example.test", status="contacted")
+    first = Conversation(
+        id="", prospect_id=prospect_id, campaign_id="campaign-first",
+        thread=[Message(sender="sellbird", content="First sent message.")],
+        status="open",
+    )
+    first.id = await state.add_conversation(first)
+    second = Conversation(
+        id="", prospect_id=prospect_id, campaign_id="campaign-second",
+        thread=[Message(sender="sellbird", content="Second sent message.")],
+        status="open",
+    )
+    second.id = await state.add_conversation(second)
+    sent_id = await state.add_outbox_item(
+        prospect_id=prospect_id, to_email="reply@example.test",
+        subject="First sent message", body="First sent message.",
+        send_at=_now_iso(), status="sent", campaign_id="campaign-first",
+        conversation_id=first.id, kind="reply", mailbox_id="mailbox-1",
+    )
+    await state.update_outbox_item(
+        sent_id, status="sent", message_id="<first@example.test>",
+        thread_ref="provider-thread",
+    )
+    inbound = InboundMessage(
+        provider_id="inbound-stable", from_email="reply@example.test",
+        subject="Re: First sent message", body="Could you explain the next step?",
+        message_id="<inbound@example.test>", in_reply_to="<first@example.test>",
+        thread_ref="provider-thread",
+    )
+    inbox_id, _ = await state.store_inbox_message({
+        "mailbox_id": "mailbox-1", "provider_id": inbound.provider_id,
+        "from_email": inbound.from_email, "subject": inbound.subject,
+        "body": inbound.body, "message_id": inbound.message_id,
+        "in_reply_to": inbound.in_reply_to, "thread_ref": inbound.thread_ref,
+    })
+
+    handler = make_handler(state, FakeProvider())
+    await handler._process_inbox_safety(inbound, inbox_id, "mailbox-1")
+
+    stored = await state.get_inbox_message(inbox_id)
+    assert stored["prospect_id"] == prospect_id
+    assert stored["conversation_id"] == first.id
+    first_after = await state.get_conversation(first.id)
+    second_after = await state.get_conversation(second.id)
+    assert [item.content for item in first_after.thread][-1] == inbound.body
+    assert len(second_after.thread) == 1
+
+
+@pytest.mark.asyncio
+async def test_unmatched_and_automated_inbound_messages_need_human_attention(state):
+    from sellbird.integrations.mail_provider import InboundMessage
+    from sellbird.models.conversation import Conversation, Message
+
+    prospect_id = await seed_prospect(state, email="reply@example.test", status="contacted")
+    conversations = []
+    for campaign_id in ("campaign-first", "campaign-second"):
+        conversation = Conversation(
+            id="", prospect_id=prospect_id, campaign_id=campaign_id,
+            thread=[Message(sender="sellbird", content="A fictional sent message.")],
+            status="open",
+        )
+        conversation.id = await state.add_conversation(conversation)
+        conversations.append(conversation)
+
+    inbound = InboundMessage(
+        provider_id="unmatched-thread", from_email="reply@example.test",
+        subject="Question", body="Could you explain the next step?",
+        thread_ref="unknown-provider-thread",
+    )
+    inbox_id, _ = await state.store_inbox_message({
+        "mailbox_id": "mailbox-1", "provider_id": inbound.provider_id,
+        "from_email": inbound.from_email, "subject": inbound.subject,
+        "body": inbound.body, "thread_ref": inbound.thread_ref,
+    })
+    handler = make_handler(state, FakeProvider())
+    await handler._process_inbox_safety(inbound, inbox_id, "mailbox-1")
+
+    stored = await state.get_inbox_message(inbox_id)
+    assert stored["folder"] == "needs_attention"
+    assert stored["conversation_id"] not in {item.id for item in conversations}
+    assert (await state.get_conversation(stored["conversation_id"])).status == "needs_human"
+
+    automated = InboundMessage(
+        provider_id="automated-reply", from_email="reply@example.test",
+        subject="Automatic response", body="I am away from the office.",
+        headers={"x-autoreply": "yes"},
+    )
+    automated_id, _ = await state.store_inbox_message({
+        "mailbox_id": "mailbox-1", "provider_id": automated.provider_id,
+        "from_email": automated.from_email, "subject": automated.subject,
+        "body": automated.body, "headers": automated.headers,
+    })
+    await handler._process_inbox_safety(automated, automated_id, "mailbox-1")
+    assert (await state.get_inbox_message(automated_id))["folder"] == "needs_attention"
 
 
 # ── gate ──
@@ -180,6 +322,9 @@ def test_bounce_detection():
 
 @pytest.mark.asyncio
 async def test_stage_campaign_renders_and_respects_approval(state):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_prospect(state)
     campaign = await seed_campaign(state, [pid])
     sender = make_sender(state, FakeProvider(), require_approval=True)
@@ -202,6 +347,122 @@ async def test_stage_campaign_renders_and_respects_approval(state):
 
 
 @pytest.mark.asyncio
+async def test_pause_all_holds_existing_due_sends(state):
+    from sellbird.operator_center import set_global_pause
+
+    pid = await seed_prospect(state, status="new")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="hello", body="A good email. Question?",
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
+    )
+    assert item_id and await state.approve_outbox(item_id) == 1
+    provider = FakeProvider()
+    sender = make_sender(state, provider, require_approval=False)
+    await set_global_pause(state, True)
+
+    await sender._run_native()
+
+    assert provider.sent == []
+    assert (await state.get_outbox_item(item_id))["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_approved_status_without_content_authorization_waits_for_review(state):
+    pid = await seed_prospect(state, status="queued")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="hello", body="A short, plain note. Question?",
+        send_at=_now_iso(), status="approved", campaign_id="c1", step=1,
+    )
+    provider = FakeProvider()
+    await make_sender(state, provider, require_approval=False)._drain_due()
+
+    item = await state.get_outbox_item(item_id)
+    assert provider.sent == []
+    assert item["status"] == "pending_review"
+    assert "approval" in item["error"]
+
+
+@pytest.mark.asyncio
+async def test_pause_all_survives_restart_and_holds_approved_send(state):
+    from sellbird.operator_center import set_global_pause
+
+    pid = await seed_prospect(state, status="new")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="hello", body="A good email. Question?",
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
+    )
+    assert item_id and await state.approve_outbox(item_id) == 1
+    await set_global_pause(state, True)
+
+    restarted = StateManager(state.db_path)
+    await restarted.init_db()
+    provider = FakeProvider()
+    sender = make_sender(restarted, provider, require_approval=False)
+    await sender._run_native()
+
+    assert provider.sent == []
+    assert (await restarted.get_outbox_item(item_id))["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_pause_all_during_send_claim_prevents_provider_call(state, monkeypatch):
+    from sellbird.operator_center import set_global_pause
+
+    pid = await seed_prospect(state, status="new")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="hello", body="A good email. Question?",
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
+    )
+    assert item_id and await state.approve_outbox(item_id) == 1
+    provider = FakeProvider()
+    sender = make_sender(state, provider, require_approval=False)
+    claim = state.claim_outbox_item
+
+    async def pause_after_claim(identifier):
+        claimed = await claim(identifier)
+        await set_global_pause(state, True)
+        return claimed
+
+    monkeypatch.setattr(state, "claim_outbox_item", pause_after_claim)
+
+    await sender._drain_due()
+
+    assert provider.sent == []
+    item = await state.get_outbox_item(item_id)
+    assert item["status"] == "approved"
+    assert "operator automation control changed" in item["error"]
+
+
+@pytest.mark.asyncio
+async def test_followups_default_off_when_staging_and_draining(state):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "initial_cold_outreach", True)
+    pid = await seed_prospect(state)
+    campaign = await seed_campaign(state, [pid])
+    provider = FakeProvider()
+    sender = make_sender(state, provider, require_approval=False)
+
+    await sender._stage_campaign_native(campaign)
+    staged = await state.get_outbox(status="approved")
+    assert [item["step"] for item in staged] == [1]
+
+    followup_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="follow-up", body="A good follow-up.", send_at=_now_iso(),
+        status="approved", campaign_id=campaign.id, step=2,
+    )
+    await sender._drain_due()
+
+    assert [item["step"] for item in await state.get_outbox(status="sent")] == [1]
+    assert (await state.get_outbox_item(followup_id))["status"] == "approved"
+
+
+@pytest.mark.asyncio
 async def test_stage_skips_unverified(state):
     pid = await seed_prospect(state, email="guess@acme.com", estatus="guess")
     await seed_campaign(state, [pid])
@@ -215,6 +476,10 @@ async def test_stage_skips_unverified(state):
 
 @pytest.mark.asyncio
 async def test_drain_sends_approved_due_items(state):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "initial_cold_outreach", True)
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_prospect(state)
     await seed_campaign(state, [pid])
     provider = FakeProvider()
@@ -246,7 +511,7 @@ async def test_drain_respects_kill_switch(state):
 
 
 @pytest.mark.asyncio
-async def test_drain_gate_failure_marks_failed(state):
+async def test_drain_gate_failure_holds_for_review(state):
     pid = await seed_prospect(state)
     await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com",
@@ -256,9 +521,46 @@ async def test_drain_gate_failure_marks_failed(state):
     provider = FakeProvider()
     sender = make_sender(state, provider)
     await sender._drain_due()
-    failed = await state.get_outbox(status="failed")
-    assert len(failed) == 1
-    assert "gate" in failed[0]["error"]
+    held = await state.get_outbox(status="pending_review")
+    assert len(held) == 1
+    assert "gate" in held[0]["error"]
+    assert provider.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hourly_cap,min_interval,expected_error",
+    [(1, 0, "hourly send cap"), (5, 30, "minimum send interval")],
+)
+async def test_rate_limit_releases_claimed_outbox_item(
+    state, hourly_cap, min_interval, expected_error
+):
+    prior_pid = await seed_prospect(state, email="prior@acme.com")
+    prior = await state.add_outbox_item(
+        prospect_id=prior_pid, to_email="prior@acme.com",
+        subject="hello", body="A good email. Question?",
+        send_at=_now_iso(), status="pending_review", campaign_id="prior", step=1,
+    )
+    assert prior and await state.approve_outbox(prior) == 1
+    await state.update_outbox_item(prior, status="sent", sent_at=_now_iso())
+
+    pid = await seed_prospect(state, email="jane@acme.com")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com",
+        subject="hello", body="A good email. Question?",
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
+    )
+    assert item_id and await state.approve_outbox(item_id) == 1
+    provider = FakeProvider()
+    sender = make_sender(state, provider)
+    sender.config.channels.email.max_hourly_sends = hourly_cap
+    sender.config.channels.email.min_send_interval_minutes = min_interval
+
+    await sender._drain_due()
+
+    held = await state.get_outbox_item(item_id)
+    assert held["status"] == "approved"
+    assert expected_error in held["error"]
     assert provider.sent == []
 
 
@@ -268,8 +570,10 @@ async def test_send_failure_recorded(state):
     await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com",
         subject="hello", body="Fine body. Question?",
-        send_at=_now_iso(), status="approved", campaign_id="c1", step=1,
+        send_at=_now_iso(), status="pending_review", campaign_id="c1", step=1,
     )
+    [item] = await state.get_outbox(status="pending_review")
+    assert await state.approve_outbox(item["id"]) == 1
     provider = FakeProvider()
     provider.fail_next = True
     sender = make_sender(state, provider)
@@ -308,11 +612,10 @@ async def test_reply_cancels_pending_outbox(state):
 
 async def _logged(state, action_type):
     import aiosqlite
-    async with aiosqlite.connect(state.db_path) as db:
-        async with db.execute(
-            "SELECT details_json FROM actions WHERE action_type = ?", (action_type,)
-        ) as cursor:
-            return [json.loads(r[0]) for r in await cursor.fetchall()]
+    async with aiosqlite.connect(state.db_path) as db, db.execute(
+        "SELECT details_json FROM actions WHERE action_type = ?", (action_type,)
+    ) as cursor:
+        return [json.loads(r[0]) for r in await cursor.fetchall()]
 
 
 @pytest.mark.asyncio
@@ -320,7 +623,8 @@ async def _logged(state, action_type):
     ("Please remove me from your list.", "question", "phrase", "remove me"),
     ("No thanks, we're all set for now.", "question", "no_thanks", "no thanks"),
     ("STOP", "question", "only_words", "stop"),
-    ("Please never write to this address again.", "unsubscribe", "model", ""),
+    ("Please never write to this address again.", "unsubscribe", "phrase",
+     "never write to this address"),
     ("תורידו אותי מהרשימה.", "question", "phrase", "תורידו אותי"),
     ("לא מעוניין, תודה.", "question", "no_thanks", "לא מעוניין, תודה"),
     ("הסר", "question", "only_words", "הסר"),
@@ -335,10 +639,11 @@ async def test_an_opt_out_records_why(state, body, intent, rule, matched):
 
     assert (await state.get_prospect(pid)).status == "opted_out"
     [d] = await _logged(state, "opt_out")
-    assert d["prospect_id"] == pid and d["prospect_email"] == "jane@acme.com"
-    assert (d["rule"], d["matched"]) == (rule, matched)
-    assert d["message"] == body
-    assert d["why"]
+    assert d["prospect_id"] == pid
+    assert d["rule"] == rule
+    assert d["source"] == "inbound_reply"
+    assert not {"prospect_email", "matched", "message", "why"} & d.keys()
+    assert body not in json.dumps(d, ensure_ascii=False)
     [convo] = await state.get_conversations_by_status("closed")
     assert d["conversation_id"] == convo.id
 
@@ -444,6 +749,55 @@ async def test_bounce_marks_invalid_and_kill_switch(state):
 
 
 @pytest.mark.asyncio
+async def test_soft_bounce_is_measured_but_not_permanently_suppressed(state):
+    from sellbird.integrations.mail_provider import InboundMessage
+
+    pid = await seed_prospect(state, status="contacted")
+    sent_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com", subject="s", body="b",
+        send_at=_now_iso(), status="approved", campaign_id="soft-bounce", step=1,
+    )
+    await state.update_outbox_item(
+        sent_id, status="sent", message_id="<soft@x>", sent_at=_now_iso(),
+    )
+    pending_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com", subject="later", body="b",
+        send_at=_now_iso(), status="approved", campaign_id="soft-bounce", step=2,
+    )
+    provider = FakeProvider()
+    provider.inbound = [InboundMessage(
+        provider_id="soft-bounce-message", from_email="mailer-daemon@example.test",
+        subject="Delivery Status Notification", body="4.2.2 mailbox full",
+        in_reply_to="<soft@x>", is_bounce=True,
+    )]
+    await make_handler(state, provider)._run_native()
+
+    assert (await state.get_prospect(pid)).email_status == "verified"
+    assert await state.is_suppressed("jane@acme.com") is None
+    assert (await state.get_outbox_item(pending_id))["status"] == "cancelled"
+    feedback = await state.recent_delivery_feedback()
+    assert feedback["soft_bounces"] == 1
+    assert feedback["hard_bounces"] == 0
+    assert feedback["complaints"] is None
+    assert feedback["provider_complaint_feedback_available"] is False
+
+
+def test_bounce_status_classifier_distinguishes_permanent_and_temporary_failures():
+    from sellbird.agents.handler import _bounce_class
+    from sellbird.integrations.mail_provider import InboundMessage
+
+    assert _bounce_class(InboundMessage(
+        provider_id="1", from_email="mailer-daemon@example.test", body="5.1.1 user unknown",
+    )) == "hard"
+    assert _bounce_class(InboundMessage(
+        provider_id="2", from_email="mailer-daemon@example.test", body="4.2.2 mailbox full",
+    )) == "soft"
+    assert _bounce_class(InboundMessage(
+        provider_id="3", from_email="mailer-daemon@example.test", body="Delivery failed",
+    )) == "unknown"
+
+
+@pytest.mark.asyncio
 async def test_inbound_dedup(state):
     await seed_prospect(state, status="contacted")
     provider = FakeProvider()
@@ -453,9 +807,9 @@ async def test_inbound_dedup(state):
     )]
     handler = make_handler(state, provider, intent="not_interested")
     await handler._run_native()
-    first = await state.get_conversations_by_status("closed")
+    first = await state.get_conversations_by_status("open")
     await handler._run_native()   # same message again → ignored via dedup
-    second = await state.get_conversations_by_status("closed")
+    second = await state.get_conversations_by_status("open")
     assert len(first) == len(second) == 1
 
 
@@ -472,13 +826,13 @@ async def test_after_an_undo_their_next_reply_is_handled_normally(state):
         body="Sorry, wrong button earlier. What does it cost?",
     )]
     await make_handler(state, provider)._run_native()
-    drafts = await state.get_outbox(status="pending_review")
-    assert [d["kind"] for d in drafts] == ["reply"]      # waits for approval, as any reply
+    # Native Claude processing is a separate, off-by-default operator control.
+    assert await state.get_outbox() == []
 
 
 @pytest.mark.asyncio
 async def test_on_autopilot_the_first_reply_after_an_undo_still_waits(state, monkeypatch):
-    # The undo panel promises their next reply is drafted for approval.
+    # A provider's legacy autopilot flag does not enable Claude auto-replies.
     monkeypatch.setattr(Cfg.channels.email, "require_approval", False)
     pid = await seed_prospect(state, status="opted_out")
     assert await state.undo_opt_out(pid) is True
@@ -489,7 +843,7 @@ async def test_on_autopilot_the_first_reply_after_an_undo_still_waits(state, mon
         body="Sorry, wrong button. What does it cost?",
     )]
     await make_handler(state, provider)._run_native()
-    assert [d["status"] for d in await state.get_outbox()] == ["pending_review"]
+    assert await state.get_outbox() == []
 
     # Only the first one: after that, autopilot is autopilot again.
     provider.inbound = [InboundMessage(
@@ -497,8 +851,8 @@ async def test_on_autopilot_the_first_reply_after_an_undo_still_waits(state, mon
         body="And is there a contract?",
     )]
     await make_handler(state, provider)._run_native()
-    # (Their newer reply also cancels the draft still waiting, as always.)
-    assert sorted(d["status"] for d in await state.get_outbox()) == ["approved", "cancelled"]
+    assert await state.get_outbox() == []
+    assert provider.sent == []
 
 
 @pytest.mark.asyncio

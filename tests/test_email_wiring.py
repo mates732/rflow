@@ -2,14 +2,14 @@
 
 import os
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import aiosqlite
 import pytest
 import pytest_asyncio
 
-from sellbird.state import StateManager
 from sellbird.models.prospect import Prospect
+from sellbird.state import StateManager
 
 
 @pytest_asyncio.fixture
@@ -118,11 +118,12 @@ async def test_sender_only_sends_verified(state, monkeypatch):
 
     class Env:
         instantly_api_key = "k"
-    sender = Sender(brain=None, state=state, config=_Cfg(), env=Env())
+    _sender = Sender(brain=None, state=state, config=_Cfg(), env=Env())
 
     # Filter logic mirrors _deploy_campaign's lead selection.
     from sellbird.agents.sender import (
-        SENDABLE_EMAIL_STATUSES, SENDABLE_EMAIL_STATUSES_WITH_RISKY,
+        SENDABLE_EMAIL_STATUSES,
+        SENDABLE_EMAIL_STATUSES_WITH_RISKY,
     )
     allowed = SENDABLE_EMAIL_STATUSES
     sendable = []
@@ -199,5 +200,5 @@ async def test_only_contacted_prospects_count_toward_the_cap(state, monkeypatch)
 async def test_a_utc_sender_counts_the_utc_day(state, monkeypatch):
     await _contacted_at(state, "a@acme.example", "2026-01-02T00:10:00")  # after midnight
     await _contacted_at(state, "b@acme.example", "2026-01-01T23:50:00")  # before midnight
-    sender = _sender_at(state, monkeypatch, datetime(2026, 1, 2, 12, 0, tzinfo=timezone.utc))
+    sender = _sender_at(state, monkeypatch, datetime(2026, 1, 2, 12, 0, tzinfo=UTC))
     assert await sender._count_sends_today() == 1

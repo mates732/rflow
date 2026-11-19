@@ -1,10 +1,13 @@
 """Checkout safety and quota recovery; all requests and sending are mocked."""
 from urllib.parse import quote, unquote
+
 import httpx
 import pytest
-from sellbird.integrations.precleared import PreclearedClient, SETTINGS_PREFIX, BUY_URL
-from tests.test_precleared import state, queue, with_check, OK_BODY
-from tests.test_outbox_native import seed_prospect, FakeProvider, make_sender
+
+from sellbird.integrations.precleared import BUY_URL, SETTINGS_PREFIX, PreclearedClient
+from tests.test_outbox_native import FakeProvider, make_sender, seed_prospect
+from tests.test_precleared import OK_BODY, queue, state, with_check  # noqa: F401
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("url", [
@@ -62,7 +65,7 @@ async def test_402_holds_sequences_allows_reply_then_recovers_next_cycle(state):
 @pytest.mark.parametrize("location", ["path", "query", "fragment"])
 async def test_encoded_key_not_exposed_in_checkout_reason(state, encoding, location):
     key = "pc_live_secret123"
-    encoded = "".join("%{:02X}".format(ord(c)) for c in key)
+    encoded = "".join(f"%{ord(c):02X}" for c in key)
     if encoding == "literal":
         encoded = key
     elif encoding == "lower":

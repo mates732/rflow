@@ -1,16 +1,15 @@
 """Extra coverage for the state layer: CRUD, dedup, analytics, robustness."""
 
 import os
-import json
 
 import pytest
 import pytest_asyncio
 
-from sellbird.state import StateManager
-from sellbird.models.company import Company
-from sellbird.models.prospect import Prospect
 from sellbird.models.campaign import Campaign, EmailStep
+from sellbird.models.company import Company
 from sellbird.models.conversation import Conversation, Message
+from sellbird.models.prospect import Prospect
+from sellbird.state import StateManager
 
 
 @pytest_asyncio.fixture

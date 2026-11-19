@@ -22,8 +22,15 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from sellbird.mailboxes import (
-    HARD_MAX_INBOX_CAP, MAIN, ConnectRefused, MailboxStore, build_provider,
-    check_provider_allows_inboxes, connect_oauth_mailbox, connect_smtp_mailbox, load_inboxes,
+    HARD_MAX_INBOX_CAP,
+    MAIN,
+    ConnectRefused,
+    MailboxStore,
+    build_provider,
+    check_provider_allows_inboxes,
+    connect_oauth_mailbox,
+    connect_smtp_mailbox,
+    load_inboxes,
 )
 from sellbird.secrets import SecretStore, SecretStoreUnavailable
 
@@ -39,7 +46,7 @@ def _refuse(message: str, code: int = 400):
 
 def _store() -> MailboxStore:
     from sellbird import dashboard
-    return MailboxStore(db_path=str(dashboard.DB_PATH))
+    return MailboxStore(db_path=dashboard._database_locator())
 
 
 def _secrets() -> SecretStore:
@@ -242,7 +249,7 @@ _connect_task: asyncio.Task | None = None
 
 # A real Google OAuth client id: digits, a dash, then .apps.googleusercontent.com.
 _GOOGLE_CLIENT_ID = re.compile(r"^\d+-[0-9a-z]+\.apps\.googleusercontent\.com$")
-_GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
 def _connect_problem(kind: str, env) -> str:
@@ -288,7 +295,7 @@ async def _test(row: dict, config, env, secrets) -> tuple[bool, str]:
         return False, "Couldn't build a connection to test."
     try:
         return await asyncio.wait_for(provider.test_connection(), timeout=30)
-    except Exception as e:  # a network failure must not 500 the page
+    except (ValueError, TypeError, OSError) as e:  # a network failure must not 500 the page
         return False, f"Couldn't check the connection ({type(e).__name__})."
 
 
@@ -313,7 +320,7 @@ def _sign_in(kind: str, address: str, env, main: bool = False) -> dict | None:
 
 
 async def _run_main_connect(kind: str, address: str) -> None:
-    config, env = _config_env()
+    _, env = _config_env()
     try:
         done = await asyncio.to_thread(_sign_in, kind, address, env, True)
         if done is None:

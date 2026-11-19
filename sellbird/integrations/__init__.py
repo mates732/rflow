@@ -5,4 +5,4 @@ dependencies (playwright, dnspython, aiosmtplib) are only loaded by the
 agents that actually use them.
 """
 
-__all__ = ["instantly", "linkedin", "email_finder", "calendar"]
+__all__ = ["calendar", "email_finder", "instantly", "linkedin"]

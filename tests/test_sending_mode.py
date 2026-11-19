@@ -8,23 +8,52 @@ works at once: nothing autopilot approved goes out after that.
 """
 
 import asyncio
-import shutil
 import sqlite3
-from pathlib import Path
 
 import pytest
 import pytest_asyncio
 
-from sellbird.config import ConfigError, load_config, refresh_sending_mode, set_require_approval
+from sellbird.config import (
+    ConfigError,
+    load_config,
+    refresh_sending_mode,
+    set_require_approval,
+)
 from sellbird.paths import PROJECT_ROOT
 from sellbird.state import MIGRATIONS, StateManager
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 @pytest.fixture
 def yaml_file(tmp_path):
     path = tmp_path / "sellbird.yaml"
-    shutil.copy(PROJECT_ROOT / "sellbird.yaml", path)
+    path.write_text(
+        "persona:\n"
+        "  name: Example Sender\n"
+        "  company: Example Company\n"
+        "  role: Owner\n"
+        "  email: sender@example.com\n"
+        "  linkedin: ''\n"
+        "  tone: clear and helpful\n"
+        "product:\n"
+        "  name: Example Product\n"
+        "  description: Example service\n"
+        "  pricing: Example pricing\n"
+        "  key_benefits: []\n"
+        "  objection_responses: {}\n"
+        "icp:\n"
+        "  industries: [Example]\n"
+        "  company_size: Any\n"
+        "  titles: [Owner]\n"
+        "  geography: [Example]\n"
+        "channels:\n"
+        "  email:\n"
+        "    enabled: true\n"
+        "    provider: gmail\n"
+        "    max_daily_sends: 5\n"
+        "    require_approval: true # native human review stays on\n",
+        encoding="utf-8",
+    )
     return path
 
 
@@ -84,7 +113,7 @@ _n = iter(range(10**6))
 
 
 async def _row(state, status):
-    from tests.test_outbox_native import seed_prospect, _now_iso
+    from tests.test_outbox_native import _now_iso, seed_prospect
     email = f"p{next(_n)}@acme.com"
     pid = await seed_prospect(state, email=email, status="replied")
     return await state.add_outbox_item(prospect_id=pid, to_email=email,
@@ -137,9 +166,12 @@ async def test_with_approval_back_on_autopilot_rows_wait_and_yours_go(state):
         db.execute("UPDATE outbox SET status = 'approved', approved_by = 'earlier' WHERE id = ?", (old,))
     provider = FakeProvider()
     await make_sender(state, provider, require_approval=True)._drain_due()
-    assert len(provider.sent) == 2                                  # yours and the pre-upgrade one
+    assert len(provider.sent) == 1                                  # only the current, verified approval
     item = await state.get_outbox_item(auto)
     assert item["status"] == "pending_review" and "autopilot" in item["error"]
+    legacy = await state.get_outbox_item(old)
+    assert legacy["status"] == "pending_review"
+    assert "approval" in legacy["error"]
 
 
 # ── the dashboard ──
@@ -155,7 +187,7 @@ def dash_yaml(client, yaml_file, monkeypatch):
 def test_the_dashboard_shows_the_mode(client, dash_yaml):
     asyncio.run(StateManager(str(client.db_path)).init_db())
     data = client.get("/api/sending-mode").json()
-    assert data["mode"] == "approval" and data["file"] == "sellbird.yaml"
+    assert data["mode"] == "approval_queue" and data["file"] == "sellbird.yaml"
     assert "provider" in data and "your_domains" in data and data["held"] == 0
 
 
@@ -169,6 +201,20 @@ def test_turning_autopilot_on_needs_the_word(client, dash_yaml):
     assert load_config(str(dash_yaml)).channels.email.require_approval is False
 
 
+def test_dashboard_refuses_automatic_mode_for_instantly(client, dash_yaml):
+    dash_yaml.write_text(
+        dash_yaml.read_text().replace("provider: gmail", "provider: instantly"))
+
+    response = client.post(
+        "/api/sending-mode",
+        json={"mode": "automatic", "confirm": "automatic"},
+    )
+
+    assert response.status_code == 409
+    assert "outside these per-email controls" in response.json()["message"]
+    assert load_config(str(dash_yaml)).channels.email.require_approval is True
+
+
 def test_turning_it_off_is_one_click_and_holds_what_autopilot_queued(client, dash_yaml):
     st = StateManager(str(client.db_path))
     asyncio.run(st.init_db())
@@ -179,31 +225,78 @@ def test_turning_it_off_is_one_click_and_holds_what_autopilot_queued(client, das
     assert load_config(str(dash_yaml)).channels.email.require_approval is True
 
 
+@pytest.mark.parametrize("mode,approval", [
+    ("manual", True), ("approval_queue", True), ("automatic", False),
+])
+def test_explicit_sending_modes_update_config_without_dropping_legacy_setting(
+    yaml_file, mode, approval
+):
+    from sellbird.config import set_sending_mode
+
+    set_sending_mode(mode, yaml_file)
+    config = load_config(str(yaml_file))
+    assert config.channels.email.effective_sending_mode == mode
+    assert config.channels.email.require_approval is approval
+
+
 @pytest.mark.asyncio
-async def test_each_autopilot_path_marks_what_it_queues(state, monkeypatch):
-    """Writer first emails, sender staging and handler replies: approved on
-    autopilot means approved_by 'autopilot'; with approval on, nothing."""
-    from tests.test_outbox_native import (Cfg, FakeProvider, InboundMessage, make_handler,
-                                          make_sender, seed_campaign, seed_prospect)
+async def test_manual_mode_does_not_create_drafts_without_an_operator_request(yaml_file):
+    from sellbird.agents.writer import Writer
+    from sellbird.config import set_sending_mode
+
+    set_sending_mode("manual", yaml_file)
+    config = load_config(str(yaml_file))
+    assert await Writer(object(), object(), config, None).run() == 0
+
+
+@pytest.mark.asyncio
+async def test_send_rate_counts_survive_restarts_in_the_outbox(state):
+    from datetime import datetime
+
+    recent = await _row(state, "pending_review")
+    older = await _row(state, "pending_review")
+    await state.update_outbox_item(
+        recent, status="sent", sent_at="2026-11-13T11:45:00")
+    await state.update_outbox_item(
+        older, status="sent", sent_at="2026-11-13T10:00:00")
+
+    rate = await state.outbox_send_rate(datetime(2026, 11, 13, 12, 0))
+
+    assert rate == {"hour_count": 1, "last_sent_at": "2026-11-13T11:45:00"}
+
+
+@pytest.mark.asyncio
+async def test_autopilot_campaign_does_not_enable_automatic_pricing_replies(state, monkeypatch):
+    """Automatic campaign sending does not grant Claude permission to reply."""
+    from tests.test_outbox_native import (
+        Cfg,
+        FakeProvider,
+        InboundMessage,
+        make_handler,
+        make_sender,
+        seed_campaign,
+        seed_prospect,
+    )
     monkeypatch.setattr(Cfg.channels.email, "require_approval", False)
     pid = await seed_prospect(state, status="new")
     campaign = await seed_campaign(state, [pid])
     await make_sender(state, FakeProvider(), require_approval=False)._stage_campaign_native(campaign)
-    replier = await seed_prospect(state, email="r@acme.com", status="contacted")
+    _replier = await seed_prospect(state, email="r@acme.com", status="contacted")
     provider = FakeProvider()
     provider.inbound = [InboundMessage(provider_id="m1", from_email="r@acme.com",
                                        subject="Re: hi", body="What does it cost?")]
     await make_handler(state, provider)._run_native()
     rows = await state.get_outbox()
     assert rows and {r["approved_by"] for r in rows} == {"autopilot"}
-    assert {r["prospect_id"] for r in rows} == {pid, replier}
+    assert {r["prospect_id"] for r in rows} == {pid}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("require_approval,status,approved_by", [
     (False, "approved", "autopilot"), (True, "pending_review", ""),
 ])
-async def test_the_writers_first_emails_are_marked_too(state, require_approval, status, approved_by):
+async def test_the_writers_first_emails_are_marked_too(
+        state, require_approval, status, approved_by, approved_product_knowledge):
     from tests.test_writer_feedback import RecordingBrain, prospect, writer
     pid = await prospect(state, "Ana")
     w = writer(RecordingBrain({"subject": "hi", "body": "Hi Ana, who answers the phones?"}), state, "gmail")
@@ -222,7 +315,7 @@ def _render(func, mode, armed=False):
     if not node:
         pytest.skip("node is not installed")
     source = (PROJECT_ROOT / "sellbird" / "web" / "app.js").read_text(encoding="utf-8")
-    parts = [re.search(rf"^function {name}\(.*?^}}\n", source, re.S | re.M).group(0)
+    parts = [re.search(rf"^function {name}\(.*?^}}\n", source, re.DOTALL | re.MULTILINE).group(0)
              for name in ("escHtml", "sendingModeBanner", "sendingModeCard")]
     script = ("const icon = () => '';\n" + "\n".join(parts) +
               f"\nlet _modeBusy = false, _autopilotArmed = {json.dumps(armed)};"
@@ -237,22 +330,26 @@ MODE = {"mode": "approval", "provider": "gmail", "file": "sellbird.local.yaml",
 
 def test_the_outbox_says_which_mode_and_offers_the_way_out():
     approval = _render("sendingModeBanner", MODE)
-    assert "Approval mode" in approval and "waits here until you approve it" in approval
-    auto = _render("sendingModeBanner", {**MODE, "mode": "autopilot", "held": 2})
-    assert "Autopilot is on" in auto and "(2 now)" in auto and "Turn off autopilot" in auto
-    instantly = _render("sendingModeBanner", {**MODE, "provider": "instantly"})
-    assert "campaigns aren’t sent to Instantly" in instantly
+    assert "Approval Queue mode" in approval and "waits in the Outbox" in approval
+    auto = _render("sendingModeBanner", {**MODE, "mode": "automatic", "held": 2})
+    assert "Automatic sending is on" in auto and "(2 now)" in auto
+    assert "Turn off automatic sending" in auto
 
 
 def test_settings_explains_both_and_asks_for_the_word():
     card = _render("sendingModeCard", MODE)
-    assert "Sending mode: Approval" in card and "<b>Autopilot</b>: Sellbird sends on its own" in card
+    assert "Automatic Email Sending" in card
+    assert "<b>Manual</b>" in card and "<b>Approval Queue</b>" in card and "<b>Automatic</b>" in card
     assert "acme.com, &lt;b&gt;x&lt;/b&gt;" in card and "sellbird.local.yaml" in card
-    assert "Turn on autopilot…" in card and 'id="autopilot-go"' not in card
+    assert "Enable Automatic…" in card and 'id="autopilot-go"' not in card
     armed = _render("sendingModeCard", MODE, armed=True)
-    assert 'id="autopilot-confirm"' in armed and 'id="autopilot-go" disabled' in armed
-    auto = _render("sendingModeCard", {**MODE, "mode": "autopilot"})
-    assert "Turn off autopilot" in auto and "works at once" in auto
+    assert 'aria-label="Type automatic to confirm"' in armed
+    assert 'id="autopilot-go" disabled' in armed
+    auto = _render("sendingModeCard", {**MODE, "mode": "automatic"})
+    assert 'Current mode: <b>automatic</b>' in auto
+    instantly = _render("sendingModeCard", {**MODE, "provider": "instantly"})
+    assert 'renderSendingModeCard()" disabled>Enable Automatic…' in instantly
+    assert "unavailable with Instantly" in instantly
 
 
 # ── review of the switch: no autopilot email after "off" ──
@@ -262,8 +359,8 @@ def test_settings_explains_both_and_asks_for_the_word():
 async def test_off_mid_cycle_stops_what_this_cycle_queues_and_sends(state, yaml_file):
     """The running loop loaded autopilot. The switch goes off mid-cycle:
     the drain and the next row queued both see it, without waiting a cycle."""
-    from tests.test_outbox_native import FakeProvider
     from sellbird.agents.sender import Sender
+    from tests.test_outbox_native import FakeProvider
     set_require_approval(False, yaml_file)
     config = load_config(str(yaml_file))                 # what `sellbird run` holds
     assert config.channels.email.require_approval is False
@@ -335,8 +432,8 @@ def test_a_byte_order_mark_is_kept(tmp_path, yaml_file):
 async def test_a_hand_edit_back_to_approval_noticed_by_the_sender_still_holds_everything(state, yaml_file):
     """Third review: the sender noticed the change first, so the loop never
     requeued and a pre-upgrade row went out."""
-    from tests.test_outbox_native import Env, FakeProvider
     from sellbird.agents.sender import Sender
+    from tests.test_outbox_native import Env, FakeProvider
     set_require_approval(False, yaml_file)
     config = load_config(str(yaml_file))
     row = await _row(state, "approved")

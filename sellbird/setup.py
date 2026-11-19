@@ -8,18 +8,23 @@ import shutil
 from pathlib import Path
 
 import yaml
-
 from pydantic import ValidationError
 
+from sellbird.ai_cost_control import CostControlManager
 from sellbird.brain import Brain
 from sellbird.config import COUNTRY_ALIASES, BrainConfig, normalize_prospect_country
-from sellbird.integrations.precleared import GET_KEY_URL, SENDER_COUNTRIES, create_free_key
+from sellbird.integrations.precleared import (
+    GET_KEY_URL,
+    SENDER_COUNTRIES,
+    create_free_key,
+)
 from sellbird.state import StateManager
 
 logger = logging.getLogger("sellbird.setup")
 
 from sellbird.paths import PROJECT_ROOT
 from sellbird.textio import read_user_text
+
 ENV_FILE = PROJECT_ROOT / ".env"
 ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
 CONFIG_FILE = PROJECT_ROOT / "sellbird.yaml"
@@ -225,7 +230,7 @@ async def _test_instantly(api_key: str) -> bool:
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             return resp.status_code == 200
-    except Exception:
+    except (ValueError, TypeError, OSError):
         return False
 
 
@@ -244,7 +249,7 @@ class SetupWizard:
 
     async def run(self):
         """Run the full interactive setup."""
-        print(f"""
+        print("""
 ╔══════════════════════════════════════════════════════════╗
 ║                                                          ║
 ║   Sellbird Setup Wizard                                    ║
@@ -319,6 +324,7 @@ class SetupWizard:
         state = StateManager()
         await state.init_db()
         brain = Brain(state, self.brain_config)
+        brain.budget_manager = CostControlManager(state)
         if await _test_claude(brain):
             print("✓ Working")
         else:
@@ -332,7 +338,10 @@ class SetupWizard:
 
     async def _check_codex(self):
         from sellbird.codex import (
-            CODEX_INSTALL_HINT, CodexError, check_cli_version, check_native_auth,
+            CODEX_INSTALL_HINT,
+            CodexError,
+            check_cli_version,
+            check_native_auth,
         )
 
         print("\n  Checking Codex CLI...", end=" ")
@@ -369,6 +378,7 @@ class SetupWizard:
         state = StateManager()
         await state.init_db()
         brain = Brain(state, self.brain_config)
+        brain.budget_manager = CostControlManager(state)
         if await _test_claude(brain):
             print("✓ Working")
         else:
@@ -792,6 +802,7 @@ class SetupWizard:
         self.precleared = {
             "enabled": True,
             "sender_country": country,
+            "address_source": current.get("address_source") or "unknown",
             "prospect_country": prospects,
         }
         self._ask_precleared_key()
@@ -911,13 +922,13 @@ class SetupWizard:
                 with open(config_file, "w", encoding="utf-8") as f:
                     f.write(text)
                 self.config_saved = True
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 _print_sellbird(f"Couldn't save your settings to {config_file.name} ({e}).")
                 _print_sellbird("Nothing in it was changed. Fix the file and re-run setup.")
 
     async def _print_summary(self):
         """Print final summary and next steps."""
-        print(f"""
+        print("""
 ╔══════════════════════════════════════════════════════════╗
 ║                                                          ║
 ║   Setup Complete!                                        ║

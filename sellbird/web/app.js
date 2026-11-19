@@ -3,6 +3,10 @@ let companyDrill = false;      // true while viewing a single company's contacts
 let _companies = [], _prospects = [], _campaigns = [];
 let _signals = null;           // last /api/signals payload, for the cohort builder
 let _desk = { items: [], i: 0 };
+let _inboxFolder = 'inbox', _inboxSelected = '', _inboxSearchTimer = null;
+let _operatorControls = null, _knowledgeEntries = [], _knowledgePreview = null;
+let _acqPoll = null;
+let _acqPlan = null;   // last acquisition plan displayed to the operator
 
 // ── Appearance ──
 //
@@ -301,12 +305,47 @@ async function api(path, opts) {
       // pass that body on so the toast can show it. Reads stay null.
       if (!opts || !opts.method || opts.method === 'GET') return null;
       const body = await r.json().catch(() => null);
-      return body && typeof body === 'object' ? {success: false, ...body} : null;
+      const result = {success: false, http_status: r.status,
+                      ...(body && typeof body === 'object' ? body : {})};
+      if (!result.message) result.message = refusedMessage(path, r.status, result.detail);
+      return result;
     }
     return await r.json();
   } catch {
     return null;
   }
+}
+
+// A refusal with no message of its own: FastAPI's {"detail": ...} for a
+// route the running backend doesn't have, or a body that isn't JSON at all.
+function refusedMessage(path, status, detail) {
+  if (status === 404 || status === 405) {
+    return 'The running R Flow backend has no handler for ' + path + ' (HTTP ' + status +
+      '). It was started before the current update. Quit R Flow and open it again.';
+  }
+  const why = typeof detail === 'string' ? detail
+    : detail ? JSON.stringify(detail).slice(0, 200) : 'no details returned';
+  return 'Request to ' + path + ' failed (HTTP ' + status + '): ' + why + '.';
+}
+
+// The backend keeps the Python it started with. When the files on disk are
+// newer, actions added since then return 404, so say so instead of failing.
+async function checkBackendVersion() {
+  const info = await api('/api/instance');
+  const stale = Boolean(info) && (info.stale === true || !info.code_version);
+  let el = document.getElementById('backend-stale');
+  if (!stale) { if (el) el.remove(); return; }
+  if (el) return;
+  const host = document.querySelector('.content-inner');
+  if (!host) return;
+  el = document.createElement('div');
+  el.id = 'backend-stale';
+  el.className = 'banner bad';
+  el.innerHTML = icon('alert') + '<div><b>The R Flow backend is out of date</b>' +
+    '<p style="color:inherit">It was started' + (info.pid ? ' (process ' + escHtml(String(info.pid)) + ')' : '') +
+    ' before the current code was installed, so newer actions such as acquisition ' +
+    'controls are unavailable. Quit R Flow and open it again.</p></div>';
+  host.prepend(el);
 }
 
 // ── Locked: no token, a wrong one, or the server can't load its own ──
@@ -360,7 +399,7 @@ function unlockWithToken(event) {
   }
   hideLock();
   loadCurrentTab();
-  loadSellbirdStatus();
+  loadSystemStatus();
 }
 
 // Downloads go through the same authorised fetch and are handed to the
@@ -420,14 +459,131 @@ function loadCurrentTab() {
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
     case 'outbox': loadOutbox(); break;
+    case 'inbox': loadInbox(); break;
+    case 'operator': loadOperatorCenter(); break;
     case 'conversations': loadConversations(); break;
     case 'activity': loadActivity(); break;
     case 'inboxes': loadInboxes(); break;
     case 'usage': loadUsage(); break;
     case 'settings': loadSettings(); loadSendingModeCard(); break;
     case 'company': loadCompany(); break;
-    case 'controls': loadSellbirdStatus(); loadLogs(); break;
+    case 'acquisition': loadAcquisition(); break;
+    case 'controls': loadSystemStatus(); break;
   }
+}
+
+// ── Acquisition control ──
+
+async function loadAcquisition() {
+  const data = await api('/api/acquisition/status');
+  const status = document.getElementById('acquisition-status');
+  if (!data || data.error) {
+    status.innerHTML = emptyState(icon('alert'), 'Acquisition status unavailable',
+      escHtml((data && data.error) || 'The dashboard server could not be reached.'));
+    return;
+  }
+  const settings = data.settings || {};
+  const job = data.job || {};
+  const progress = job.progress || {};
+  const metrics = job.metrics || {};
+  const labels = {
+    idle: 'Idle', running: 'Running', paused: 'Paused', completed: 'Completed',
+    failed: 'Failed', cancelled: 'Cancelled'
+  };
+  const stateLabel = labels[job.status] || 'Error';
+  status.innerHTML =
+    '<div class="acq-status-card"><span class="muted">Job status</span><strong>' +
+    escHtml(stateLabel) + '</strong></div>' +
+    '<div class="acq-status-card"><span class="muted">Current stage</span><strong>' +
+    escHtml(job.stage_label || 'None') + '</strong></div>' +
+    '<div class="acq-status-card"><span class="muted">Background scheduler</span><strong>Inactive</strong></div>' +
+    '<div class="acq-status-card"><span class="muted">Database</span><strong>' +
+    (data.database && data.database.available ? 'Active' : 'Not configured') + '</strong></div>';
+  const total = Number(progress.total || 0);
+  const processed = Number(progress.processed || 0);
+  const percent = total > 0 ? Math.max(0, Math.min(100, Math.round(processed * 100 / total))) : 0;
+  document.getElementById('acq-progress').innerHTML =
+    '<div class="acq-progress">' +
+    '<div class="acq-progress-line"><strong>' + escHtml(job.stage_label || 'Waiting for an operator') +
+    '</strong><span class="muted">' + (total > 0
+      ? escHtml(processed + ' / ' + total + ' · ' + percent + '%')
+      : 'No stage progress reported yet') + '</span></div>' +
+    (total > 0 ? '<div class="acq-progress-track" role="progressbar" aria-valuenow="' +
+      percent + '" aria-valuemin="0" aria-valuemax="100"><div class="acq-progress-fill" style="width:' +
+      percent + '%"></div></div>' : '') + '</div>';
+  document.getElementById('acq-metrics').innerHTML = [
+    ['Businesses', metrics.businesses_profiled, 'profiled / ' + (metrics.businesses_total ?? 0)],
+    ['Remaining to profile', metrics.businesses_remaining ?? 0, 'businesses'],
+    ['Emails found', metrics.emails_found ?? 0, 'saved contacts'],
+    ['Emails verified', metrics.emails_verified ?? 0, 'verified addresses'],
+    ['Drafts', metrics.drafts_generated ?? 0, 'first-touch drafts'],
+    ['Stage errors', progress.errors ?? 0, 'current job'],
+    ['Skipped', progress.skipped ?? 0, 'current job'],
+    ['Provider cost today', '$' + Number(metrics.provider_cost_today_usd || 0).toFixed(4), 'discovery only']
+  ].map(item => '<div class="acq-metric"><span>' + escHtml(String(item[0])) +
+    '</span><strong>' + escHtml(String(item[1])) + '</strong><span>' +
+    escHtml(String(item[2])) + '</span></div>').join('');
+  const last = document.getElementById('acq-last-run');
+  const result = job.result && Object.keys(job.result).length
+    ? ' · Result: ' + escHtml(JSON.stringify(job.result)) : '';
+  const error = job.error ? '<p class="text-bad">' + escHtml(job.error) + '</p>' : '';
+  const blockers = (job.blockers || []).map(item =>
+    '<p class="text-bad">Waiting: ' + escHtml(item) + '</p>').join('');
+  last.innerHTML = '<strong>' + escHtml(stateLabel) + '</strong>' +
+    (job.stage_label ? '<p>Stage: ' + escHtml(job.stage_label) + result + '</p>' : '') +
+    (job.updated_at ? '<p>Last activity: ' + escHtml(job.updated_at) + '</p>' : '') +
+    '<p>Discovery cap: $' + escHtml(String(settings.max_spend ?? 'not configured')) +
+    ' · Profile batch: ' + escHtml(String(settings.profile_limit ?? 'not configured')) +
+    ' · Draft target/day: ' + escHtml(String(settings.draft_target ?? 'not configured')) + '</p>' +
+    error + blockers;
+  const legacy = document.getElementById('acq-legacy-schedule');
+  legacy.textContent = settings.legacy_schedule_configured
+    ? 'A daily schedule remains saved in the existing configuration. It is not started or executed.'
+    : 'No legacy daily schedule is enabled. R Flow does not schedule recurring acquisition.';
+  const workerActive = Boolean(job.worker_active);
+  const running = job.status === 'running';
+  const paused = job.status === 'paused';
+  document.getElementById('acq-go').disabled = workerActive || running || paused;
+  document.getElementById('acq-pause').disabled = !running;
+  document.getElementById('acq-resume').disabled = !paused || workerActive;
+  document.getElementById('acq-stop').disabled = !(running || paused);
+  if (workerActive || running) {
+    if (!_acqPoll) _acqPoll = setInterval(loadAcquisition, 2500);
+  } else if (_acqPoll) {
+    clearInterval(_acqPoll);
+    _acqPoll = null;
+  }
+}
+
+async function runAcquisition(action) {
+  const url = action === 'next'
+    ? '/api/acquisition/start/next'
+    : '/api/acquisition/' + action;
+  const opts = {method: 'POST'};
+  // Go starts exactly the stage and record set that were displayed: echo the
+  // plan back so the backend can refuse a silent stage switch.
+  if (action === 'next' && _acqPlan) {
+    opts.headers = {'Content-Type': 'application/json'};
+    opts.body = JSON.stringify({planned: _acqPlan});
+  }
+  const data = await api(url, opts);
+  showToast(data && data.success
+    ? (data.stage ? data.message + ': ' + data.stage : data.message)
+    : (data && data.message) ||
+      'Could not reach the R Flow backend for ' + url + '. Check that R Flow is still running.',
+    data && data.success ? 'success' : 'error');
+  if (!(data && data.success)) {
+    checkBackendVersion();
+    // The backend refused because the displayed plan is stale (a different
+    // stage or record set is now eligible). Show the updated plan and require
+    // a fresh operator action instead of executing anything.
+    if (data && data.http_status === 409 && data.plan) {
+      _acqPlan = data.plan;
+      await loadLiveStatus();
+    }
+    return;
+  }
+  await loadAcquisition();
 }
 
 // ── Today: what needs a human ──
@@ -490,6 +646,7 @@ async function loadLiveStatus() {
       'Is the dashboard window still open?</p>';
     return;
   }
+  _acqPlan = d.plan || null;
   const glyph = {done: icon('check'), running: '<span class="pulse"></span>', partial: '', waiting: ''};
   const fill = {done: 'var(--good)', running: 'var(--accent)', partial: 'var(--accent)', waiting: 'var(--line-strong)'};
   const rows = d.steps.map(s => {
@@ -516,13 +673,18 @@ async function loadLiveStatus() {
     ? '<div class="banner bad" style="margin:8px 0 0">' + icon('alert') + '<p style="color:inherit">' +
       (d.stopped || []).map(r => escHtml(jobName(r))).join(', ') + ' stopped before finishing.</p></div>'
     : '';
+  const nextRunsAcquisition = ['controls', 'discover'].includes(d.next_tab);
+  const nextAction = nextRunsAcquisition
+    ? 'runAcquisition(\'next\')'
+    : 'goTab(' + jsq(d.next_tab) + ')';
   el.innerHTML =
     '<div class="live-head">' + runningHtml +
       '<span class="setup-pct">Cost so far $' + Number(d.cost_usd || 0).toFixed(2) + '</span></div>' +
     stoppedHtml +
     '<div class="steps">' + rows + '</div>' +
     (d.next ? '<div class="live-next">' + icon('arrow') + '<span><b>Next</b> · ' + escHtml(d.next) + '</span>' +
-      (d.next_tab ? '<button class="btn btn-secondary btn-sm" onclick="goTab(' + jsq(d.next_tab) + ')">Go</button>' : '') +
+      (d.next_tab ? '<button class="btn btn-secondary btn-sm" onclick="' + nextAction + '">' +
+        (nextRunsAcquisition ? 'Go · Run stage' : 'Go') + '</button>' : '') +
       '</div>' : '') +
     '<div class="live-flag">Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 10 seconds</div>';
 }
@@ -656,7 +818,10 @@ async function loadRuns() {
     '<div class="run">' +
       '<span class="name">' + escHtml(r.stage) + '</span>' + badge(r.status) +
       '<span class="when">' + relTime(r.started_at) + '</span>' +
-      '<span class="stats">' + (r.records || 0) + ' records · ' +
+      '<span class="stats">' + (r.stage === 'profile'
+        ? (r.attempted || 0) + ' attempted · ' + (r.succeeded || 0) + ' completed · ' +
+          (r.failed || 0) + ' failed · ' + (r.review || 0) + ' review · '
+        : (r.records || 0) + ' records · ') +
         (r.cost_usd ? '$' + Number(r.cost_usd).toFixed(4) : 'free') + '</span>' +
     '</div>').join('') + '</div>';
 }
@@ -911,7 +1076,12 @@ async function loadDiscoverProviders() {
     const btn = document.getElementById('disc-run');
     btn.disabled = true;
     btn.textContent = 'Estimate first';
-    showToast(data.running_kind === 'profile' ? 'Finished reading websites.' : 'Discovery finished.', 'success');
+    const report = data.last_report || {};
+    const problems = (report.errors || []).length ||
+      ['failed', 'partial', 'cancelled'].includes((report.profile_outcomes || {}).status);
+    showToast(problems ? 'Finished with failures or items needing review.' :
+      (data.running_kind === 'profile' ? 'Finished reading websites.' : 'Discovery finished.'),
+      problems ? 'error' : 'success');
   }
   renderDiscoverResult(data.last_report, running);
 }
@@ -1039,9 +1209,14 @@ function renderDiscoverResult(report, running) {
 
   if (report.profiled_companies !== undefined && report.new_companies === undefined) {
     el.innerHTML = '<div class="subhead">Last run</div><div class="stats-grid">' +
-      stat('Websites read', report.profiled_companies || 0, 'accent') +
+      stat('Websites attempted', report.profiled_companies || 0, 'accent') +
+      stat('Completed', (report.profile_outcomes || {}).succeeded || 0) +
+      stat('Failed', (report.profile_outcomes || {}).failed || 0) +
+      stat('Need review', (report.profile_outcomes || {}).review || 0) +
       stat('Facts recorded', report.profile_observations || 0) +
       stat('Cost', 'free') + '</div>' +
+      ((report.profile_outcomes || {}).error ? '<div class="test-result error">' +
+        escHtml(report.profile_outcomes.error) + '</div>' : '') +
       (report.stopped ? '<div class="test-result error" style="margin-top:14px">Stopped early: ' + escHtml(report.stopped) + '</div>' : '');
     return;
   }
@@ -1051,8 +1226,11 @@ function renderDiscoverResult(report, running) {
       stat('Already known', report.known_companies || 0) +
       stat('Observations', report.observations || 0) +
       stat('Filtered as junk', report.junk || 0) +
-      (report.profiled_companies ? stat('Websites read', report.profiled_companies) : '') +
-      stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free') +
+      stat('Need review', report.review || 0) +
+      (report.profiled_companies ? stat('Websites attempted', report.profiled_companies) : '') +
+      (report.provider === 'serper'
+        ? stat('Query cost estimate (not billing)', '$' + Number(report.consumed_cost_estimate || 0).toFixed(4))
+        : stat('Actual cost', report.actual_cost ? '$' + report.actual_cost.toFixed(4) : 'free')) +
     '</div>' +
     (report.stopped ? '<div class="test-result error" style="margin-top:14px">' +
       'Stopped early: ' + escHtml(report.stopped) + '</div>' : '') +
@@ -1407,10 +1585,30 @@ async function testInstantly() {
   el.innerHTML = '<div class="test-result ' + (data.success ? 'success' : 'error') + '">' + escHtml(failMsg(data, '')) + '</div>';
 }
 
-// ── Controls ──
+// ── R Flow system overview ──
 
-async function loadSellbirdStatus() {
-  const data = await api('/api/sellbird/status');
+function systemStateName(state) {
+  return ({
+    active: 'Active',
+    inactive: 'Inactive',
+    error: 'Error',
+    not_configured: 'Not configured',
+  })[state] || 'Error';
+}
+
+function systemStatusCard(label, item, detail) {
+  item = item || {};
+  const state = item.state || 'error';
+  return '<div class="acq-status-card">' +
+    '<span class="muted">' + escHtml(label) + '</span>' +
+    '<strong class="system-state system-' + escHtml(state) + '">' +
+      systemStateName(state) + '</strong>' +
+    (detail ? '<span class="muted">' + escHtml(detail) + '</span>' : '') +
+  '</div>';
+}
+
+async function loadSystemStatus() {
+  const data = await api('/api/system/status');
   const headerDot = document.getElementById('header-dot');
   const headerText = document.getElementById('header-status-text');
 
@@ -1420,58 +1618,46 @@ async function loadSellbirdStatus() {
     headerText.textContent = 'Offline';
     return;
   }
-  const running = !!data.running;
+  const backend = data.backend || {};
+  headerDot.className = 'status-dot ' +
+    (backend.state === 'active' ? 'running' : backend.state === 'error' ? 'offline' : 'stopped');
+  headerText.textContent = 'R Flow ' + systemStateName(backend.state).toLowerCase();
 
-  headerDot.className = 'status-dot ' + (running ? 'running' : 'stopped');
-  headerText.textContent = running ? 'Sellbird is running' : 'Sellbird is stopped';
-  document.getElementById('control-dot').className = 'dot ' + (running ? 'running' : 'stopped');
-  const label = document.getElementById('control-label');
-  label.className = 'label ' + (running ? 'running' : 'stopped');
-  label.textContent = running ? 'Running' : 'Stopped';
+  const pause = data.pause_all || {};
+  const sending = data.sending || {};
+  const autonomy = data.reply_autonomy || {};
+  const outbox = data.outbox || {};
+  const container = document.getElementById('system-status-grid');
+  container.innerHTML =
+    systemStatusCard('Backend', backend, backend.detail) +
+    systemStatusCard('Local dashboard', data.dashboard, data.dashboard?.detail) +
+    systemStatusCard('SQLite database', data.database, data.database?.detail) +
+    systemStatusCard('Inbox synchronization', data.inbox_sync,
+      data.inbox_sync?.last_result
+        ? 'Last sync: ' + data.inbox_sync.last_result +
+          (data.inbox_sync.last_completed_at ? ' · ' + formatDate(data.inbox_sync.last_completed_at) : '')
+        : data.inbox_sync?.detail) +
+    systemStatusCard('Claude orchestration', data.claude, data.claude?.detail) +
+    systemStatusCard('Reply autonomy', autonomy,
+      'Mode: ' + (autonomy.mode || 'unknown').replace(/_/g, ' ').toUpperCase()) +
+    systemStatusCard('Pause All', pause,
+      pause.paused === true ? 'All operator-controlled automations are paused.' :
+        pause.paused === false ? 'Not paused.' : 'State unavailable.') +
+    systemStatusCard('Sending kill switch', sending, sending.paused
+      ? 'Paused' + (sending.reason ? ': ' + sending.reason : '') : 'Not paused.') +
+    systemStatusCard('Outbox', outbox,
+      (outbox.pending_review || 0) + ' awaiting review · ' +
+      (outbox.approved || 0) + ' approved · ' + (outbox.sending || 0) + ' sending');
 
-  const meta = document.getElementById('control-meta');
-  if (running && data.pid) {
-    let info = 'PID ' + escHtml(String(data.pid));
-    if (data.started_at) info += ' &middot; started ' + formatDate(data.started_at);
-    meta.innerHTML = info;
-  } else {
-    meta.innerHTML = 'Sellbird wakes every few minutes, does what needs doing, and sleeps.';
-  }
-
-  document.getElementById('btn-start').style.display = running ? 'none' : '';
-  document.getElementById('btn-stop').style.display = running ? '' : 'none';
-}
-
-async function startSellbird() {
-  const btn = document.getElementById('btn-start');
-  btn.disabled = true;
-  const data = await api('/api/sellbird/start', {method: 'POST'});
-  if (data && data.success) showToast('Sellbird started.', 'success');
-  else showToast((data && data.message) || 'Failed to start.', 'error');
-  btn.disabled = false;
-  loadSellbirdStatus();
-}
-
-async function stopSellbird() {
-  const btn = document.getElementById('btn-stop');
-  btn.disabled = true;
-  const data = await api('/api/sellbird/stop', {method: 'POST'});
-  if (data && data.success) showToast('Sellbird stopped.', 'success');
-  else showToast((data && data.message) || 'Failed to stop.', 'error');
-  btn.disabled = false;
-  loadSellbirdStatus();
-}
-
-async function loadLogs() {
-  const data = await api('/api/sellbird/logs');
-  const el = document.getElementById('log-viewer');
-  if (data && data.lines && data.lines.length) {
-    const stick = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
-    el.textContent = data.lines.join('\n');
-    if (stick) el.scrollTop = el.scrollHeight;
-  } else {
-    el.textContent = 'No logs yet. Start Sellbird to see activity.';
-  }
+  const events = data.recent_events || [];
+  document.getElementById('system-events').innerHTML = events.length
+    ? events.map(event =>
+        '<div class="tl-row"><span class="tl-icon">' + icon('activity') + '</span>' +
+        '<span class="tl-text">' + escHtml(event.action || 'event') + '</span>' +
+        '<span class="tl-agent">' + escHtml(event.source || '') +
+        (event.at ? ' · ' + escHtml(formatDate(event.at)) : '') + '</span></div>'
+      ).join('')
+    : '<p class="muted">No system events recorded yet.</p>';
 }
 
 // ── Pipeline data ──
@@ -1658,10 +1844,10 @@ async function loadOutbox() {
 
   actions.innerHTML =
     (pending.length && !data.paused
-      ? (pending.length > pending.filter(p => heldReason(p)).length
+      ? (pending.some(p => !heldReason(p) &&
+          !p.context?.authorization?.approval_problem)
         ? '<button class="btn btn-primary btn-sm" onclick="outboxApproveAll()" ' +
-          'title="Emails Sellbird held are left for you to approve one by one">Approve all ' +
-          (pending.length - pending.filter(p => heldReason(p)).length) + '</button>' : '') : '') +
+          'title="Only recipient-authorized drafts are approved; held drafts are left for individual review">Approve eligible all</button>' : '') : '') +
     (data.paused
       ? '<button class="btn btn-secondary btn-sm" onclick="sendingToggle(\'resume\')">' +
         'Resume sending</button>'
@@ -1670,7 +1856,11 @@ async function loadOutbox() {
 
   // The kill switch gets a banner only when it's actually on — a permanent
   // bar for a thing that isn't happening is just noise.
-  banner.innerHTML = sendingModeBanner(_sendingMode) + (data.paused
+  banner.innerHTML = sendingModeBanner(_sendingMode) +
+    (data.authorization_review_problem
+      ? '<div class="banner bad">' + icon('alert') + '<div><b>Recipient authorization cannot be checked</b>' +
+        '<p>' + escHtml(data.authorization_review_problem) + '</p></div></div>' : '') +
+    (data.paused
     ? '<div class="banner bad">' + icon('alert') + '<div><b>Sending is paused</b>' +
         '<p>' + escHtml(data.paused) + '. Approved mail stays queued until you resume.</p></div></div>'
     : '');
@@ -1727,7 +1917,7 @@ const CONTACT_SOURCES = {
 };
 
 // What the draft is built on, so every claim can be checked against it.
-function renderDeskContext(ctx) {
+function renderDeskContext(ctx, itemId) {
   if (!ctx) return '';
   const row = (k, v) => v ? '<div class="k">' + k + '</div><div class="v">' + v + '</div>' : '';
   const href = safeHref(ctx.website);
@@ -1748,6 +1938,7 @@ function renderDeskContext(ctx) {
     row('Found via', escHtml(Object.prototype.hasOwnProperty.call(CONTACT_SOURCES, ctx.contact_source)
       ? CONTACT_SOURCES[ctx.contact_source] : ctx.contact_source)) +
     row('Email', email) +
+    row('Permission to contact', renderAuthorizationReview(ctx.authorization, itemId)) +
     row('Signals', signals) +
     row('Campaign', ctx.campaign ? escHtml(ctx.campaign) +
       ' <span class="muted">(how they were found, not a fact about them)</span>' : '') +
@@ -1755,62 +1946,199 @@ function renderDeskContext(ctx) {
   '</div>';
 }
 
-// ── Approval or autopilot ──
-// Approval (the default): every email waits in the Outbox for you.
-// Autopilot (channels.email.require_approval: false): Sellbird sends on its
-// own, and still holds what gate.autopilot_review flags. Turning autopilot
-// on takes typing the word; turning it off is one click and works at once.
+function renderAuthorizationReview(auth, itemId) {
+  if (!auth) {
+    return '<span class="badge t-bad">BLOCKED</span> Authorization status is unavailable.';
+  }
+  const verified = auth.status === 'verified';
+  const details = [
+    ['Contact source', auth.contact_source],
+    ['Contact type', auth.contact_type],
+    ['Sender legal name', auth.sender_legal_name],
+    ['Legal basis', auth.basis],
+    ['Basis reason', auth.basis_reason],
+    ['Purpose', auth.purpose],
+    ['Evidence reference', auth.evidence_ref],
+    ['Verified by', auth.reviewed_by],
+    ['Verified at', auth.verified_at],
+    ['Granted at', auth.granted_at],
+    ['Expires at', auth.expires_at],
+    ['Objection / suppression', auth.objection],
+  ].filter(([, value]) => value)
+    .map(([label, value]) => '<div><b>' + label + ':</b> ' + escHtml(value) + '</div>')
+    .join('');
+  const checks = [
+    ['Prior informed consent documented', auth.prior_informed_consent],
+    ['GDPR basis documented', auth.gdpr_basis_documented],
+    ['Transparency documented', auth.transparency_documented],
+    ['Obtained during sale', auth.obtained_during_sale],
+    ['Own similar service', auth.own_similar_service],
+    ['Opt-out offered at collection', auth.opt_out_at_collection],
+  ].map(([label, value]) => '<div><b>' + label + ':</b> ' +
+      (value ? 'Yes' : 'No') + '</div>').join('');
+  const problems = (auth.problems || [])
+    .map(problem => '<div>' + escHtml(problem) + '</div>').join('');
+  const discovery = !auth.contact_source && auth.discovery_source
+    ? '<div>Public discovery source (not proof of permission): ' +
+      escHtml(auth.discovery_source) + '</div>' : '';
+  const approvalProblem = auth.approval_problem
+    ? '<div class="text-bad"><b>Approval blocked:</b> ' +
+      escHtml(auth.approval_problem) + '</div>' : '';
+  const doNotContact = auth.objection || (auth.problems || []).some(problem =>
+    String(problem).toLowerCase().includes('do-not-contact'));
+  const form = auth.can_record && !verified && !auth.objection && !doNotContact
+    ? '<form class="authorization-form" onsubmit="saveOutboxAuthorization(event,' +
+      jsq(itemId) + ');return false">' +
+      '<h4>Record recipient-specific evidence</h4>' +
+      '<p class="muted">Enter facts from the actual record. Do not infer consent or a legal basis. ' +
+      'Saving evidence does not approve or send this email.</p>' +
+      '<label>Contact source / how the address was obtained<input name="contact_source" required maxlength="500"></label>' +
+      '<label>Sender legal name (must match active reviewed configuration)<input name="sender_legal_name" required maxlength="200"></label>' +
+      '<label>Purpose (must match the active configured offer)<input name="purpose" required maxlength="500"></label>' +
+      '<label>Legal basis<select name="basis" required><option value="">Select documented basis</option>' +
+      '<option value="prior_consent">Prior informed consent</option>' +
+      '<option value="existing_customer">Existing customer exception</option></select></label>' +
+      '<label>Contact type<select name="contact_type" required><option value="">Select recipient type</option>' +
+      '<option value="business">Business</option><option value="personal">Personal</option></select></label>' +
+      '<label>Reason this basis applies<textarea name="basis_reason" required maxlength="1000"></textarea></label>' +
+      '<label>Private evidence reference (not the document contents)<input name="evidence_ref" required maxlength="500"></label>' +
+      '<label>Person who reviewed the evidence<input name="reviewed_by" required maxlength="200"></label>' +
+      '<label>Permission granted at (your local time)<input type="datetime-local" name="granted_at" required></label>' +
+      '<label>Permission expires at (your local time)<input type="datetime-local" name="expires_at" required></label>' +
+      '<div class="authorization-checks">' +
+      '<label><input type="checkbox" name="prior_informed_consent"> Informed prior consent is documented</label>' +
+      '<label><input type="checkbox" name="gdpr_basis_documented"> GDPR basis is documented</label>' +
+      '<label><input type="checkbox" name="transparency_documented"> Transparency information is documented</label>' +
+      '<label><input type="checkbox" name="obtained_during_sale"> Address obtained during a sale</label>' +
+      '<label><input type="checkbox" name="own_similar_service"> Service is the sender’s own similar service</label>' +
+      '<label><input type="checkbox" name="opt_out_at_collection"> Opt-out was offered at collection</label>' +
+      '</div><button class="btn btn-secondary btn-sm">Save evidence for this recipient</button></form>'
+    : '';
+  return '<div class="authorization-review">' +
+    '<span class="badge ' + (verified ? 't-good">AUTHORIZATION VERIFIED' : 't-bad">SENDING BLOCKED') +
+    '</span><div>Approving the draft does not grant permission to contact this recipient.</div>' +
+    details + checks + discovery + problems + approvalProblem + form +
+    '</div>';
+}
+
+function renderClaimValidation(review) {
+  if (!review) {
+    return '<div class="banner wait"><div><b>Evidence review is unavailable</b>' +
+      '<p>This draft will be checked again before it can be sent automatically.</p></div></div>';
+  }
+  const claims = Array.isArray(review.claims) ? review.claims : [];
+  const warning = !['verified', 'qualified'].includes(review.decision);
+  const details = claims.map(claim => {
+    const sources = (claim.supporting_evidence || []).map(evidence => {
+      const href = safeHref(evidence.source_url);
+      const source = href
+        ? '<a href="' + href + '" target="_blank" rel="noopener noreferrer">' +
+          escHtml(evidence.source_title || evidence.source_url) + ' &#8599;</a>'
+        : escHtml(evidence.source_title || evidence.source_url || 'Source unavailable');
+      return '<div class="muted"><b>' + source + '</b>' +
+        (evidence.source_excerpt
+          ? '<br>' + escHtml(evidence.source_excerpt) : '') +
+        (evidence.last_verified_at
+          ? '<br>Verified ' + escHtml(evidence.last_verified_at) : '') +
+        '</div>';
+    }).join('');
+    return '<div class="claim-review-row"><b>' +
+      escHtml(claim.validation_result || 'requires_review') + '</b>: ' +
+      escHtml(claim.text || '') +
+      (sources || '<div class="muted">No supporting source is attached.</div>') +
+      '</div>';
+  }).join('');
+  const status = warning
+    ? 'One or more factual claims need operator review.'
+    : review.decision === 'qualified'
+      ? 'Claims are supported only when phrased as possibilities.'
+      : claims.length
+        ? 'Claim references are recorded below.'
+        : 'No factual company claims were detected.';
+  return '<div class="banner ' + (warning ? 'wait' : '') + '">' +
+    '<div><b>Evidence review · ' + escHtml(review.decision || 'unknown') + '</b>' +
+    '<p>' + escHtml(status) + ' Research version ' +
+    escHtml(String(review.research_version || 0)) + '.</p>' +
+    (details ? '<div class="claim-review-details">' + details + '</div>' : '') +
+    '</div></div>';
+}
+
+async function saveOutboxAuthorization(event, itemId) {
+  const form = event.target;
+  const values = Object.fromEntries(new FormData(form).entries());
+  const dateToIso = value => {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? '' : parsed.toISOString();
+  };
+  for (const key of ['granted_at', 'expires_at']) {
+    values[key] = dateToIso(values[key]);
+  }
+  for (const key of [
+    'prior_informed_consent', 'gdpr_basis_documented', 'transparency_documented',
+    'obtained_during_sale', 'own_similar_service', 'opt_out_at_collection',
+  ]) {
+    values[key] = form.elements.namedItem(key).checked;
+  }
+  const data = await api('/api/outbox/' + encodeURIComponent(itemId) + '/authorization', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(values),
+  });
+  if (data?.success) {
+    showToast(data.message || 'Evidence recorded. Draft remains unapproved.', 'success');
+    await loadOutbox();
+  } else showToast(failMsg(data, 'Could not record authorization evidence.'), 'error');
+}
+
+// ── Sending mode ──
+// Automatic mode is opt-in. The backend still applies all independent send
+// checks; Manual and Approval Queue both require a human Outbox approval.
 let _sendingMode = null, _autopilotArmed = false, _modeBusy = false;
 
 function sendingModeBanner(m) {
   if (!m) return '';
-  if (m.mode === 'autopilot') {
-    return '<div class="banner wait mode-banner">' + icon('alert') + '<div><b>Autopilot is on</b>' +
-      '<p>Sellbird sends email on its own. It holds anything that links to a site that isn’t yours or ' +
-      'quotes its own instructions; those wait here' + (m.held ? ' (' + m.held + ' now)' : '') + '.</p></div>' +
-      '<button class="btn btn-secondary btn-sm" onclick="setSendingMode(\'approval\')"' +
-        (_modeBusy ? ' disabled' : '') + '>Turn off autopilot</button></div>';
+  if (m.mode === 'automatic') {
+    return '<div class="banner wait mode-banner">' + icon('alert') + '<div><b>Automatic sending is on</b>' +
+      '<p>R Flow sends only after its eligibility, suppression, deliverability and technical checks. ' +
+      'Held messages wait for your review' + (m.held ? ' (' + m.held + ' now)' : '') + '.</p></div>' +
+      '<button class="btn btn-secondary btn-sm" onclick="setSendingMode(\'approval_queue\')"' +
+        (_modeBusy ? ' disabled' : '') + '>Turn off automatic sending</button></div>';
   }
-  const instantly = m.provider === 'instantly';
-  return '<div class="banner mode-banner">' + icon('check') + '<div><b>Approval mode</b>' +
-    '<p>' + (instantly
-      ? 'Instantly can’t hold single emails, so campaigns aren’t sent to Instantly until you turn on autopilot.'
-      : 'Every email Sellbird writes waits here until you approve it.') +
-    ' <a href="#" onclick="goTab(\'settings\');return false">About autopilot</a></p></div></div>';
+  return '<div class="banner mode-banner">' + icon('check') + '<div><b>' +
+    (m.mode === 'manual' ? 'Manual mode' : 'Approval Queue mode') + '</b><p>' +
+    (m.mode === 'manual'
+      ? 'Background draft generation is off. Start Draft Generation yourself; every draft still waits for your approval.'
+      : 'R Flow prepares drafts in the background. Every email waits in the Outbox until you approve it.') +
+    '</p></div></div>';
 }
 
 function sendingModeCard(m) {
   if (!m) return '<div class="card muted">Couldn’t read the sending mode.</div>';
-  const auto = m.mode === 'autopilot';
-  const instantly = m.provider === 'instantly';
+  const automatic = m.mode === 'automatic';
+  const providerUnsupported = m.provider === 'instantly';
   const domains = (m.your_domains || []).map(escHtml).join(', ') || 'none yet';
-  let html = '<div class="card mode-card"><h3>Sending mode: ' + (auto ? 'Autopilot' : 'Approval') + '</h3>' +
-    '<p><b>Approval</b> (the default): every email Sellbird writes, first emails, follow-ups and replies, ' +
-      'waits in the Outbox until you approve it.' +
-      (instantly ? ' On Instantly, which can’t hold single emails, that means campaigns aren’t deployed.' : '') + '</p>' +
-    '<p><b>Autopilot</b>: Sellbird sends on its own, on schedule, within your daily limit and quiet hours. ' +
-      'Opt-outs, bounces and Pause all sending work the same. It still holds an email for you when it links ' +
-      'to, or gives an address at, a site that isn’t yours, or quotes Sellbird’s own instructions: text from ' +
-      'websites and replies can try to steer what it writes. The first reply after you undo an opt-out waits too.</p>' +
+  let html = '<div class="card mode-card"><h3>Automatic Email Sending</h3>' +
+    '<p>Current mode: <b>' + escHtml(m.mode.replace('_', ' ')) + '</b>. All modes retain suppression, ' +
+      'unsubscribe, duplicate, stop-on-reply, address, authorization and sender-identity checks.</p>' +
+    '<div class="settings-row"><div><b>Manual</b><p>Background draft generation is disabled. Start it yourself; each email requires review.</p></div>' +
+      '<button class="btn btn-secondary btn-sm" onclick="setSendingMode(\'manual\')"' +
+      (_modeBusy || m.mode === 'manual' ? ' disabled' : '') + '>Use Manual</button></div>' +
+    '<div class="settings-row"><div><b>Approval Queue</b><p>Drafts are prepared in the background and wait in the Outbox for your approval.</p></div>' +
+      '<button class="btn btn-secondary btn-sm" onclick="setSendingMode(\'approval_queue\')"' +
+      (_modeBusy || m.mode === 'approval_queue' ? ' disabled' : '') + '>Use Approval Queue</button></div>' +
+    '<div class="settings-row"><div><b>Automatic</b><p>Eligible messages may be sent without individual approval, within configured limits and windows. This mode is off by default on new installs.</p></div>' +
+      '<button class="btn btn-primary btn-sm" onclick="_autopilotArmed=true;renderSendingModeCard()"' +
+      (_modeBusy || automatic || providerUnsupported ? ' disabled' : '') + '>Enable Automatic…</button></div>' +
+    (providerUnsupported ? '<p class="muted">Automatic mode is unavailable with Instantly because the local backend cannot enforce per-message rate controls on remote campaigns.</p>' : '') +
     '<p class="muted">Counted as yours: ' + domains + (m.booking_page ? '; your booking page ' + escHtml(m.booking_page) : '') +
       '. Add others under <code>channels.email.link_domains</code> in <code>' + escHtml(m.file) + '</code>.</p>';
-  if (auto) {
-    html += '<div class="convo-actions"><span class="muted">Turning it off works at once: emails autopilot ' +
-      'approved that haven’t gone out come back to the Outbox.' +
-      (instantly ? ' Campaigns already on Instantly keep running until you pause them there.' : '') + '</span>' +
-      '<button class="btn btn-primary btn-sm" onclick="setSendingMode(\'approval\')"' +
-        (_modeBusy ? ' disabled' : '') + '>Turn off autopilot</button></div>';
-  } else if (_autopilotArmed) {
-    html += '<div class="convo-actions mode-confirm"><span class="muted">Approve a batch or two by hand first ' +
-      'and read what Sellbird writes. Type <b>autopilot</b> to turn it on. It starts from Sellbird’s next cycle.</span>' +
-      '<input class="form-input" id="autopilot-confirm" autocomplete="off" aria-label="Type autopilot to confirm" ' +
-        'oninput="document.getElementById(\'autopilot-go\').disabled = this.value.trim().toLowerCase() !== \'autopilot\'" ' +
-        'onkeydown="if (event.key === \'Enter\' && this.value.trim().toLowerCase() === \'autopilot\') setSendingMode(\'autopilot\')">' +
-      '<button class="btn btn-primary btn-sm" id="autopilot-go" disabled onclick="setSendingMode(\'autopilot\')">Turn on autopilot</button>' +
+  if (_autopilotArmed && !automatic) {
+    html += '<div class="convo-actions mode-confirm"><span class="muted">Automatic mode can send eligible emails without individual review. ' +
+      'Daily limits, send windows, suppression, authorization and technical checks remain active. Type <b>automatic</b> to confirm.</span>' +
+      '<input class="form-input" id="autopilot-confirm" autocomplete="off" aria-label="Type automatic to confirm" ' +
+        'oninput="document.getElementById(\'autopilot-go\').disabled = this.value.trim().toLowerCase() !== \'automatic\'" ' +
+        'onkeydown="if (event.key === \'Enter\' && this.value.trim().toLowerCase() === \'automatic\') setSendingMode(\'automatic\')">' +
+      '<button class="btn btn-primary btn-sm" id="autopilot-go" disabled onclick="setSendingMode(\'automatic\')">Confirm Automatic</button>' +
       '<button class="btn btn-ghost btn-sm" onclick="_autopilotArmed=false;renderSendingModeCard()">Cancel</button></div>';
-  } else {
-    html += '<div class="convo-actions"><button class="btn btn-secondary btn-sm" ' +
-      'onclick="_autopilotArmed=true;renderSendingModeCard()">Turn on autopilot…</button></div>';
   }
   return html + '</div>';
 }
@@ -1831,7 +2159,7 @@ async function loadSendingModeCard() {
 async function setSendingMode(mode) {
   if (_modeBusy) return;
   const body = {mode};
-  if (mode === 'autopilot') {
+  if (mode === 'automatic') {
     const input = document.getElementById('autopilot-confirm');
     body.confirm = input ? input.value.trim().toLowerCase() : '';
   }
@@ -1843,12 +2171,11 @@ async function setSendingMode(mode) {
     });
     if (res && res.success) {
       _autopilotArmed = false;
-      showToast(mode === 'autopilot'
-        ? 'Autopilot is on from Sellbird’s next cycle. Held emails still wait for you.'
-        : 'Autopilot is off. Every email waits for you' +
-          (res.requeued ? '; ' + res.requeued + ' queued by autopilot came back to the Outbox.' : '.') +
-          (_sendingMode && _sendingMode.provider === 'instantly'
-            ? ' Campaigns already on Instantly keep running: pause them in Instantly.' : ''), 'success');
+      showToast(mode === 'automatic'
+        ? 'Automatic sending is on from the next cycle. Ineligible or held emails still wait for you.'
+        : 'Automatic sending is off. Every email waits for you' +
+          (res.requeued ? '; ' + res.requeued + ' queued automatic messages came back to the Outbox.' : '.') ,
+          'success');
     } else {
       showToast(failMsg(res, 'Couldn’t change the sending mode.'), 'error');
     }
@@ -1903,8 +2230,11 @@ function renderDesk(items, i) {
   const actions = editing
     ? '<button class="btn btn-primary" onclick="deskSave(' + jsq(cur.id) + ')">Save</button>' +
       '<button class="btn btn-secondary" onclick="deskEdit(null)">Cancel</button>'
-    : '<button class="btn btn-primary" onclick="outboxAct(' + jsq(cur.id) + ',\'approve\')">' +
-        'Approve <kbd>A</kbd></button>' +
+    : (cur.context?.authorization?.approval_problem
+        ? '<button class="btn btn-primary" disabled title="' +
+          escHtml(cur.context.authorization.approval_problem) + '">Approval blocked</button>'
+        : '<button class="btn btn-primary" onclick="outboxAct(' + jsq(cur.id) + ',\'approve\')">' +
+          'Approve <kbd>A</kbd></button>') +
       '<button class="btn btn-secondary" onclick="deskEdit(' + jsq(cur.id) + ')">' +
         'Edit <kbd>E</kbd></button>' +
       '<button class="btn btn-secondary" onclick="outboxAct(' + jsq(cur.id) + ',\'reject\')">' +
@@ -1916,7 +2246,8 @@ function renderDesk(items, i) {
       '<div class="to-line">To <b>' + escHtml(cur.to_email) + '</b>' +
         '<span class="tag">' + (cur.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(cur.step))) + '</span>' +
         '<span class="muted">sends ' + formatDate(cur.send_at) + '</span></div>' +
-      renderDeskContext(cur.context) +
+      renderDeskContext(cur.context, cur.id) +
+      renderClaimValidation(cur.claim_validation) +
       (heldReason(cur)
         ? '<div class="banner wait desk-held">' + icon('alert') + '<div><b>Sellbird held this instead of sending it</b>' +
           '<div>' + escHtml(heldReason(cur)) + '. Read it before approving: text from a website or an ' +
@@ -2015,7 +2346,10 @@ async function outboxAct(id, action) {
 async function outboxApproveAll() {
   if (deskBusy()) return;
   const data = await api('/api/outbox/approve-all', {method: 'POST'});
-  if (data && data.success) showToast('Approved ' + data.approved + ' email(s).' + (data.held
+  if (data && data.success) showToast('Approved ' + data.approved + ' eligible email(s).' +
+    (data.blocked_authorization
+      ? ' ' + data.blocked_authorization + ' blocked for missing authorization or email verification.'
+      : '') + (data.held
     ? ' ' + data.held + ' Sellbird held ' + (data.held === 1 ? 'is' : 'are') + ' left for you to read and approve one by one.'
     : ''), 'success');
   else showToast(failMsg(data, 'Approve-all failed.'), 'error');
@@ -2059,6 +2393,9 @@ function renderCompaniesPage(page) {
     '<th>Industry</th><th>Location</th><th class="num">Contacts</th><th>Added</th></tr></thead><tbody>';
   data.slice(start, start + COMPANIES_PER_PAGE).forEach((c, j) => {
     const i = start + j;
+    const fitTitle = (c.fit_explanation
+      ? 'Priority: ' + c.fit_explanation.priority + '. '
+      : '') + (c.fit_reasons || []).join(' · ');
     const website = c.website || (c.domain ? 'https://' + c.domain : '');
     const domain = safeHref(website)
       ? '<a href="' + safeHref(website) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' +
@@ -2067,7 +2404,7 @@ function renderCompaniesPage(page) {
     html += '<tr class="clickable" onclick="showCompanyContacts(' + i + ')">' +
       '<td><div class="cell-stack"><span class="cell-main">' + escHtml(c.name) + '</span>' +
         '<span class="cell-sub">' + domain + '</span></div></td>' +
-      '<td title="' + escHtml((c.fit_reasons || []).join(' · ')) + '">' +
+      '<td title="' + escHtml(fitTitle) + '">' +
         (typeof c.fit === 'number' ? meterHtml(c.fit) : '') + '</td>' +
       '<td title="' + escHtml(c.register_why || '') + '">' + escHtml(c.register_status || '') + '</td>' +
       '<td>' + (c.industry ? '<span class="tag">' + escHtml(c.industry) + '</span>' : '') + '</td>' +
@@ -2093,12 +2430,26 @@ function companyInfoCard(company, profile) {
   const c = (profile && profile.company) || company;
   const reg = (profile && profile.register) || {};
   const obs = (profile && profile.observations) || [];
+  const fitExplanation = reg.fit_explanation || company.fit_explanation || {};
   const link = (url, text) => safeHref(url)
     ? '<a href="' + safeHref(url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(text || url) + '</a>'
     : escHtml(text || url || '');
   const website = c.website || (c.domain ? 'https://' + c.domain : '');
   const row = (k, v) => v ? '<tr><td class="muted" style="width:170px;vertical-align:top">' + k +
     '</td><td style="white-space:normal">' + v + '</td></tr>' : '';
+  const dimension = (label, item) => {
+    if (!item) return '';
+    const sources = (item.source_urls || []).map(url => link(url, url)).join(', ');
+    return '<div><b>' + escHtml(label) + ':</b> ' + escHtml(item.status || 'unknown') +
+      (sources ? ' — ' + sources : '') + '</div>';
+  };
+  const fitDetail = fitExplanation.dimensions
+    ? '<b>Priority: ' + escHtml(fitExplanation.priority || 'unknown') + '</b>' +
+      dimension('Company suitability', fitExplanation.dimensions.company_suitability) +
+      dimension('Contact quality', fitExplanation.dimensions.contact_quality) +
+      dimension('Business opportunity', fitExplanation.dimensions.business_opportunity) +
+      dimension('Engagement', fitExplanation.dimensions.engagement)
+    : '';
   const latest = {};
   for (const o of obs) {
     const key = o.signal_code + '|' + (o.value_text || o.value_num);
@@ -2110,7 +2461,17 @@ function companyInfoCard(company, profile) {
   ).join('<br>');
   const people = by('DECISION_MAKER_TITLE').length ? by('DECISION_MAKER_TITLE') : by('CONTACT_FOUND');
   const form = by('CONTACT_FORM_URL')[0];
-  const shown = new Set(['DECISION_MAKER_TITLE', 'CONTACT_FOUND', 'CONTACT_FORM_URL', 'HIRING_ROLE', 'FOUND_IN_SERP', 'TECH_STACK']);
+  const publicContacts = by('BUSINESS_CONTACT').map(o => {
+    try {
+      const finding = JSON.parse(o.value_text);
+      return escHtml(finding.kind || 'contact') + ': ' + link(o.evidence_url, finding.value) +
+        ' <span class="muted">' + escHtml((o.observed_at || '').slice(0, 16)) + '</span>';
+    } catch {
+      return '<span class="muted">Unreadable contact finding; review the observation.</span>';
+    }
+  }).slice(0, 12).join('<br>');
+  const attempt = ((profile && profile.profile_attempts) || [])[0];
+  const shown = new Set(['DECISION_MAKER_TITLE', 'CONTACT_FOUND', 'CONTACT_FORM_URL', 'BUSINESS_CONTACT', 'HIRING_ROLE', 'FOUND_IN_SERP', 'TECH_STACK']);
   const other = Object.values(latest).filter(o => !shown.has(o.signal_code));
   let html = '<div class="card" style="margin-bottom:16px"><div class="card-head"><h3>' + escHtml(c.name || c.domain) + '</h3>' +
     '<span class="meta">' + (typeof company.fit === 'number' ? 'Fit ' + company.fit + ' / 100' : '') + '</span></div>' +
@@ -2118,9 +2479,13 @@ function companyInfoCard(company, profile) {
     row('Website', link(website, c.domain || website)) +
     row('Sector', escHtml(c.industry)) +
     row('Area', escHtml(c.location)) +
+    row('Profile outcome', attempt ? escHtml(attempt.status + ' · identity: ' + attempt.identity_status +
+      (attempt.error ? ' · ' + attempt.error : '')) : 'Not yet checked') +
+    row('Public contacts', publicContacts) +
     row('Why selected', escHtml(reg.why_selected || (company.fit_reasons || []).join(' · '))) +
     row('Status', '<b>' + escHtml(reg.status || company.register_status || '') + '</b>' +
       (reg.why_not_contacted || company.register_why ? ' — ' + escHtml(reg.why_not_contacted || company.register_why) : '')) +
+    row('Evidence-based qualification', fitDetail) +
     row('People named on site', list(people, 8)) +
     row('Contact form', form ? link(form.value_text, form.value_text) : '') +
     row('Hiring', list(by('HIRING_ROLE'), 6)) +
@@ -2582,6 +2947,72 @@ function renderConversations() {
   el.innerHTML = bar + shown.map(convoCard).join('');
 }
 
+function handoffSummaryHtml(h) {
+  if (!h || typeof h !== 'object') return '';
+  const identity = [h.customer_name, h.company, h.contact].filter(Boolean).join(' · ');
+  const list = (label, values) => Array.isArray(values) && values.length
+    ? '<p><b>' + label + ':</b> ' + values.map(escHtml).join('; ') + '</p>' : '';
+  const interests = (h.solution_interest || []).map(code => ({
+    virtual_reception: 'Virtual reception',
+    sim_connection_or_supply: 'SIM connection or supply',
+    additional_or_custom_feature: 'Additional/custom feature',
+  }[code] || code));
+  const stated = h.customer_stated || {};
+  const statedFacts = Object.entries(stated)
+    .filter(([, fact]) => fact && fact.value)
+    .flatMap(([key, fact]) => {
+      const label = ({
+        business_type: 'Business type',
+        virtual_reception_interest: 'Virtual reception interest',
+        current_phone_number_interest: 'Current phone number',
+        sim_connection_interest: 'SIM connection interest',
+        sim_purchase_interest: 'SIM purchase interest',
+        pricing_request: 'Pricing request',
+        discount_request: 'Discount request',
+        demo_interest: 'Demo interest',
+        meeting_request: 'Meeting requested',
+        positive_interest: 'Positive interest',
+        additional_feature_interest: 'Additional feature interest',
+        collaboration_models_mentioned: 'Collaboration models mentioned',
+        credit_conditions_question: 'Credit conditions question',
+      }[key] || key);
+      const evidence = Array.isArray(fact.evidence) ? fact.evidence : [];
+      const detail = evidence.length
+        ? ' — ' + evidence.map(escHtml).join('; ')
+        : '';
+      return ['<p><b>' + label + ':</b> ' +
+        escHtml(typeof fact.value === 'string' ? fact.value : 'stated') +
+        detail + '</p>'];
+    }).join('');
+  const requirements = Array.isArray(h.requirements) ? h.requirements.map(item =>
+    (item.reason_code ? item.reason_code.replaceAll('_', ' ') + ': ' : '') +
+      (item.customer_statement || '')
+  ) : [];
+  return '<div class="thread-handoff"><div class="sender">' +
+    'Human follow-up requested · not a confirmation the customer was contacted</div>' +
+    (h.reason ? '<p><b>Reason:</b> ' + escHtml(h.reason) + '</p>' : '') +
+    (identity ? '<p><b>Customer:</b> ' + escHtml(identity) + '</p>' : '') +
+    (h.business_type ? '<p><b>Business type:</b> ' + escHtml(h.business_type) + '</p>' : '') +
+    (h.request ? '<p><b>Request:</b> ' + escHtml(h.request) + '</p>' : '') +
+    list('Solution interests', interests) +
+    statedFacts +
+    (h.sim_connection_requested ? '<p><b>SIM connection:</b> requested</p>' : '') +
+    (h.sim_purchase_requested ? '<p><b>SIM supply/purchase:</b> requested</p>' : '') +
+    list('Requirements from conversation', requirements) +
+    list('Objections', h.objections) +
+    list('Already explained', h.already_explained) +
+    list('Needs confirmation', h.needs_confirmation) +
+    (h.human_action ? '<p><b>Human action:</b> ' + escHtml(h.human_action) + '</p>' : '') +
+    (h.next_step ? '<p><b>Next step:</b> ' + escHtml(h.next_step) + '</p>' : '') +
+    ((h.priority || h.urgency) === 'urgent'
+      ? '<span class="tag">Urgent priority</span>'
+      : (h.priority || h.urgency) === 'normal'
+        ? '<span class="tag">Normal priority</span>'
+        : '') +
+    (!h.history_available ? '<p class="muted">No saved conversation history was available; verify context before replying.</p>' : '') +
+    '</div>';
+}
+
 function convoCard(c) {
   const items = (c.emails || []).map(e => ({ts: e.sent_at, email: e}))
     .concat((c.thread || []).map(m => ({ts: m.timestamp, msg: m})))
@@ -2606,21 +3037,28 @@ function convoCard(c) {
       '<div class="td-body">' + escHtml(c.draft.body) + '</div>' +
       '<button class="btn btn-primary btn-sm" onclick="goTab(\'outbox\')">Review in Outbox' + icon('arrow') + '</button></div>'
     : '';
+  const handoff = handoffSummaryHtml(c.handoff);
+  const operatorNotice = c.status === 'needs_human'
+    ? '<div class="thread-handoff"><p><b>Primary operator:</b> ' +
+      (c.primary_operator ? escHtml(c.primary_operator) : 'Not configured') +
+      (c.operator_problem ? '<br><span class="text-bad">' +
+        escHtml(c.operator_problem) + '</span>' : '') + '</p></div>'
+    : '';
   const name = [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || 'Unknown';
   const stage = own(STAGE_LABELS, c.stage) ? '<span class="tag">' + STAGE_LABELS[c.stage] + '</span>' : '';
   return '<div class="convo-card"><div class="convo-head">' +
     '<span class="avatar">' + initials(c.first_name, c.last_name) + '</span>' +
     '<div><h3>' + escHtml(name) + '</h3><div class="sub">' +
-      escHtml([c.company, c.prospect_email].filter(Boolean).join(' · ')) + ' · ' + relTime(c.updated_at) + '</div></div>' +
+      escHtml([c.company, c.phone, c.prospect_email].filter(Boolean).join(' · ')) + ' · ' + relTime(c.updated_at) + '</div></div>' +
     // An escalation's intent badge says the same as its status: show one.
-    '<div class="tags">' + (c.intent && !(c.status === 'needs_human' && c.intent === 'escalate') ? badge(c.intent) : '') +
+    '<div class="tags">' +
+      (c.intent && !(c.status === 'needs_human' && c.intent === 'escalate') ? badge(c.intent) : '') +
       stage + badge(c.status) + '</div></div>' +
     '<div class="thread">' + (thread || '<p class="muted" style="font-size:13px">No messages in this thread yet.</p>') +
-    draft + '</div>' + convoActions(c) + '</div>';
+    operatorNotice + handoff + draft + '</div>' + convoActions(c) + '</div>';
 }
 
-// Sellbird answers new replies only on open conversations: an escalated one
-// waits for you to reply yourself, then close it or hand it back.
+// Automation resumes only after the operator explicitly returns control.
 function convoActions(c) {
   if (c.status === 'needs_human' && c.prospect_status === 'opted_out') {
     // A complaint or legal threat from someone who opted out: handing it
@@ -2634,11 +3072,12 @@ function convoActions(c) {
   if (c.status === 'needs_human') {
     return '<div class="convo-actions"><span class="muted">' + icon('alert') +
       'Sellbird handed this to you. Reply from your inbox, then:</span>' +
-      '<button class="btn btn-secondary btn-sm" onclick="setConvoStatus(' + jsq(c.id) + ',\'open\')">Hand back to Sellbird</button>' +
+      '<button class="btn btn-secondary btn-sm" onclick="setConvoStatus(' + jsq(c.id) + ',\'open\')">Resume automation</button>' +
       '<button class="btn btn-secondary btn-sm" onclick="setConvoStatus(' + jsq(c.id) + ',\'closed\')">Close</button></div>';
   }
   if (c.status === 'open') {
-    return '<div class="convo-actions"><button class="btn btn-ghost btn-sm" onclick="setConvoStatus(' +
+    return '<div class="convo-actions"><button class="btn btn-secondary btn-sm" onclick="takeOverConversation(' +
+      jsq(c.id) + ')">Take over</button><button class="btn btn-ghost btn-sm" onclick="setConvoStatus(' +
       jsq(c.id) + ',\'closed\')">Close conversation</button></div>';
   }
   if (c.status === 'closed' && c.prospect_status === 'opted_out') {
@@ -2659,10 +3098,877 @@ async function setConvoStatus(id, status) {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({status: status}),
   });
-  if (data && data.success) showToast(status === 'open' ? 'Open again. Sellbird will answer the next reply.' : 'Closed. A new reply starts a new conversation.', 'success');
+  if (data && data.success) showToast(status === 'open' ? 'Automation resumed for this conversation.' : 'Conversation closed; automation is paused.', 'success');
   else showToast(failMsg(data, 'Could not update that conversation.'), 'error');
   loadConversations();
   loadToday();
+}
+
+async function takeOverConversation(id) {
+  const data = await api('/api/conversations/' + encodeURIComponent(id) + '/takeover', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+  });
+  if (data?.success) showToast('You have taken control; automatic replies are paused.', 'success');
+  else showToast(failMsg(data, 'Could not take over this conversation.'), 'error');
+  loadConversations();
+  loadToday();
+}
+
+// ── R Flow Inbox ──
+
+function setInboxFolder(folder) {
+  _inboxFolder = folder;
+  _inboxSelected = '';
+  document.querySelectorAll('[data-inbox-folder]').forEach(button => {
+    const active = button.dataset.inboxFolder === folder;
+    button.classList.toggle('on', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  loadInbox();
+}
+
+function scheduleInboxSearch() {
+  clearTimeout(_inboxSearchTimer);
+  _inboxSearchTimer = setTimeout(loadInbox, 250);
+}
+
+async function loadInbox() {
+  const list = document.getElementById('inbox-list');
+  if (!list) return;
+  const query = document.getElementById('inbox-search')?.value || '';
+  const params = new URLSearchParams({
+    folder: _inboxFolder, q: query,
+    unread: String(document.getElementById('inbox-unread')?.checked || false),
+  });
+  const data = await api('/api/inbox?' + params.toString());
+  if (!data) { list.innerHTML = offlineState(); return; }
+  const counts = data.counts || {};
+  const status = document.getElementById('inbox-sync-status');
+  const latest = (data.sync_runs || [])[0];
+  status.innerHTML = latest
+    ? '<p class="muted">Last sync: ' + escHtml(relTime(latest.completed_at || latest.started_at)) +
+      ' · ' + escHtml(latest.status) + (latest.error ? ' · ' + escHtml(latest.error) : '') + '</p>'
+    : '<p class="muted">Inbox has not synced yet.</p>';
+  navCount('nav-inbox', counts.unread || 0);
+  list.innerHTML = (data.messages || []).length
+    ? data.messages.map(inboxRow).join('')
+    : '<div class="card">' + emptyState(icon('inboxes'), 'No messages',
+        'Sync your connected mailbox or change the folder filter.') + '</div>';
+  if (_inboxSelected) await loadInboxDetail(_inboxSelected);
+}
+
+function inboxRow(message) {
+  const person = [message.first_name, message.last_name].filter(Boolean).join(' ')
+    || message.from_email || 'Unknown sender';
+  return '<button class="inbox-row ' + (_inboxSelected === message.id ? 'selected ' : '') +
+      (!message.is_read && _inboxFolder !== 'sent' ? 'unread' : '') +
+      '" onclick="openInboxMessage(' + jsq(message.id) + ')">' +
+    '<span class="inbox-row-head"><b>' + escHtml(person) + '</b><small>' +
+      escHtml(relTime(message.received_at)) + '</small></span>' +
+    '<span class="muted">' + escHtml(message.company || message.from_email || '') + '</span>' +
+    '<span class="inbox-row-subject">' + escHtml(message.subject || '(no subject)') + '</span>' +
+    '<span class="inbox-row-preview">' + escHtml((message.body || '').slice(0, 130)) + '</span></button>';
+}
+
+async function openInboxMessage(id) {
+  _inboxSelected = id;
+  await loadInboxDetail(id);
+}
+
+async function loadInboxDetail(id) {
+  const el = document.getElementById('inbox-detail');
+  const message = await api('/api/inbox/' + encodeURIComponent(id));
+  if (!message) { el.innerHTML = '<p class="muted">Could not load this message.</p>'; return; }
+  if (message.folder !== 'sent' && !message.is_read) {
+    await api('/api/inbox/' + encodeURIComponent(id) + '/state', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({is_read: true}),
+    });
+    message.is_read = 1;
+  }
+  const person = [message.first_name, message.last_name].filter(Boolean).join(' ')
+    || message.from_email || 'Unknown sender';
+  const analysis = message.analysis || {};
+  const review = analysis.review || {};
+  const analysisPanel = analysis.summary || analysis.escalation_reason || analysis.draft_reply
+    || analysis.handoff_summary
+    ? '<div class="inbox-analysis"><b>' +
+      escHtml(analysis.generation_status === 'policy_handoff'
+        ? 'Business handoff · human review' : (analysis.category || 'Claude analysis')) + '</b>' +
+      (review.decision ? '<p><b>Independent review: ' + escHtml(review.decision) +
+        '</b> · ' + escHtml(String(review.attempts || 0)) + ' attempt(s)</p>' : '') +
+      (review.issues?.length ? '<ul>' + review.issues.map(issue =>
+        '<li>' + escHtml(issue) + '</li>').join('') + '</ul>' : '') +
+      (review.required_changes?.length ? '<p>Requested corrections: ' +
+        escHtml(review.required_changes.join('; ')) + '</p>' : '') +
+      (analysis.summary ? '<p>' + escHtml(analysis.summary) + '</p>' : '') +
+      (analysis.escalation_reason ? '<p class="text-bad">' + escHtml(analysis.escalation_reason) + '</p>' : '') +
+      handoffSummaryHtml(analysis.handoff_summary) +
+      (analysis.source_ids?.length ? '<small>Knowledge sources: ' +
+        analysis.source_ids.map(id => escHtml(id +
+          (analysis.source_refs?.[id] ? ' · ' + analysis.source_refs[id] : ''))).join('<br>') +
+        '</small>' : '') +
+      '</div>' : '';
+  const history = (message.conversation_history || []).map(item =>
+    '<div class="thread-msg ' + (item.sender === 'prospect' ? 'received' : 'sent') + '">' +
+    '<div class="sender">' + escHtml(item.sender === 'prospect' ? person : 'You') +
+    (item.timestamp ? ' · ' + escHtml(relTime(item.timestamp)) : '') + '</div>' +
+    escHtml(item.content || '') + '</div>').join('');
+  const historyHtml = history
+    ? '<details class="inbox-history"><summary>Conversation history</summary>' + history + '</details>'
+    : '';
+  const processingError = message.process_error
+    ? '<div class="inbox-analysis"><b>Safety processing needs attention</b><p class="text-bad">' +
+      escHtml(message.process_error) + '</p><button class="btn btn-secondary btn-sm" onclick="retryInboxSafety(' +
+      jsq(id) + ')">Reset retry limit and sync again</button></div>' : '';
+  const attachmentWarning = message.attachment_notice
+    ? '<div class="inbox-analysis"><b>Attachments not available</b><p>' +
+      escHtml(message.attachment_notice) + '</p></div>' : '';
+  const canReply = message.folder !== 'sent' && !message.is_bounce;
+  const archiveButton = message.folder !== 'sent'
+    ? '<button class="btn btn-ghost btn-sm" onclick="archiveInboxMessage(' + jsq(id) + ')">Archive</button>'
+    : '';
+  const inboxStateButtons = message.folder !== 'sent'
+    ? '<button class="btn btn-ghost btn-sm" onclick="setInboxMessageState(' + jsq(id) +
+      ',{is_read:' + (!message.is_read) + '})">' +
+      (message.is_read ? 'Mark unread' : 'Mark read') + '</button>' +
+      (message.folder === 'needs_attention'
+        ? '<button class="btn btn-ghost btn-sm" onclick="setInboxMessageState(' + jsq(id) +
+          ',{folder:\'inbox\'})">Return to Inbox</button>'
+        : '<button class="btn btn-ghost btn-sm" onclick="setInboxMessageState(' + jsq(id) +
+          ',{folder:\'needs_attention\'})">Needs attention</button>')
+    : '';
+  el.innerHTML = '<div class="inbox-detail-head"><div><h3>' + escHtml(message.subject || '(no subject)') +
+    '</h3><p class="muted">' + escHtml(person) + ' · ' + escHtml(message.from_email || '') +
+    ' · ' + escHtml(message.company || 'Company not linked') +
+    (message.to_email ? '<br>To: ' + escHtml(message.to_email) : '') +
+    '</p><small>' +
+    escHtml(message.received_at || '') + '</small></div></div>' +
+    processingError + attachmentWarning + historyHtml +
+    '<div class="inbox-message-body">' + escHtml(message.body || '') + '</div>' + analysisPanel +
+    (canReply ? '<div class="page-actions inbox-actions">' +
+      '<button class="btn btn-secondary btn-sm" onclick="analyzeInboxMessage(' + jsq(id) + ')">Claude: analyze / draft</button>' +
+      inboxStateButtons + archiveButton + '</div>' +
+      '<div class="form-group"><label class="form-label" for="inbox-reply-body">Your reply</label>' +
+      '<textarea id="inbox-reply-body" class="form-input inbox-reply-editor" rows="10">' +
+      escHtml(analysis.draft_reply || '') + '</textarea></div>' +
+      '<button class="btn btn-primary btn-sm" onclick="previewInboxReply(' + jsq(id) + ')">Preview reply</button>' +
+      '<div id="inbox-reply-preview" class="inbox-reply-preview"></div>'
+      : (archiveButton ? '<div class="page-actions inbox-actions">' + inboxStateButtons + archiveButton + '</div>' : ''));
+}
+
+async function syncInbox() {
+  const data = await api('/api/inbox/sync?safety_only=true', {method: 'POST'});
+  if (data?.success) showToast('Inbox synced. No email was sent.', 'success');
+  else showToast(failMsg(data, 'Inbox sync failed.'), 'error');
+  await loadInbox();
+}
+
+async function retryInboxSafety(id) {
+  const data = await api('/api/inbox/' + encodeURIComponent(id) + '/retry', {method: 'POST'});
+  if (!data?.success) {
+    showToast(failMsg(data, 'Could not reset the safety retry limit.'), 'error');
+    return;
+  }
+  showToast('Retry limit reset. Inbox sync will retry the safety checks.', 'success');
+  await syncInbox();
+}
+
+async function archiveInboxMessage(id) {
+  const data = await api('/api/inbox/' + encodeURIComponent(id) + '/state', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({folder: 'archived'}),
+  });
+  if (data?.success) {
+    showToast('Message archived.', 'success');
+    _inboxSelected = '';
+    document.getElementById('inbox-detail').innerHTML = '<p class="muted">Choose a message to read it.</p>';
+    loadInbox();
+  } else showToast(failMsg(data, 'Could not archive message.'), 'error');
+}
+
+async function setInboxMessageState(id, state) {
+  const data = await api('/api/inbox/' + encodeURIComponent(id) + '/state', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(state),
+  });
+  if (!data?.success) {
+    showToast(failMsg(data, 'Could not update the message.'), 'error');
+    return;
+  }
+  await loadInbox();
+  if (_inboxSelected === id) await loadInboxDetail(id);
+}
+
+async function analyzeInboxMessage(id) {
+  const data = await api('/api/inbox/' + encodeURIComponent(id) + '/analyze', {method: 'POST'});
+  if (!data?.success) {
+    showToast(failMsg(data, 'Claude could not analyze this message.'), 'error');
+    return;
+  }
+  showToast(data.analysis?.outbox_id ? 'Draft added to Outbox for review.' :
+    'Message analyzed; it needs your attention.', 'success');
+  await loadInboxDetail(id);
+}
+
+async function previewInboxReply(id) {
+  const body = document.getElementById('inbox-reply-body')?.value || '';
+  const data = await api('/api/inbox/' + encodeURIComponent(id) + '/reply/preview', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({body}),
+  });
+  if (!data?.success) {
+    showToast(failMsg(data, 'Could not preview this reply.'), 'error');
+    return;
+  }
+  const target = document.getElementById('inbox-reply-preview');
+  if (!target) return;
+  const blocked = (data.blocked_reasons || []).map(reason =>
+    '<li>' + escHtml(reason) + '</li>').join('');
+  target.innerHTML = '<section class="inbox-preview-card"><h4>Review before sending</h4>' +
+    '<p><b>To:</b> ' + escHtml(data.to) + '</p>' +
+    '<p><b>Subject:</b> ' + escHtml(data.subject) + '</p>' +
+    '<pre>' + escHtml(data.body || '') + '</pre>' +
+    '<details><summary>Thread headers</summary><dl>' +
+    '<dt>Message-ID</dt><dd>' + escHtml(data.message_id || '') + '</dd>' +
+    '<dt>In-Reply-To</dt><dd>' + escHtml(data.in_reply_to || '(missing)') + '</dd>' +
+    '<dt>References</dt><dd>' + escHtml(data.references || '(missing)') + '</dd>' +
+    '</dl></details>' +
+    (blocked ? '<div class="inbox-preview-blocked"><b>Sending blocked</b><ul>' + blocked + '</ul></div>' : '') +
+    '<button class="btn btn-primary" ' + (data.can_send ? '' : 'disabled ') +
+      'onclick="sendInboxReply(' + jsq(id) + ',' + jsq(data.outbox_id) + ',' +
+      jsq(data.updated_at) + ',' + jsq(data.to) + ')">Send email</button>' +
+    '<small>Nothing is sent until you click Send email and confirm.</small></section>';
+  target.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+}
+
+async function sendInboxReply(messageId, outboxId, expectedUpdatedAt, to) {
+  if (!window.confirm('Send this reply to ' + to + '?')) return;
+  const data = await api('/api/outbox/' + encodeURIComponent(outboxId) + '/send', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({expected_updated_at: expectedUpdatedAt}),
+  });
+  if (!data?.success) {
+    showToast(failMsg(data, 'The reply was not sent.'), 'error');
+    return;
+  }
+  showToast('Reply sent.', 'success');
+  await loadInboxDetail(messageId);
+  await loadConversations();
+}
+
+// ── Claude controls and approved knowledge ──
+
+async function loadOperatorCenter() {
+  const [data, system, knowledge, activity, aiCost, systemStatus] = await Promise.all([
+    api('/api/operator/controls'),
+    api('/api/operator/status'),
+    api('/api/knowledge'),
+    api('/api/activity'),
+    api('/api/ai/cost/status'),
+    api('/api/system/status'),
+  ]);
+  if (!data) {
+    document.getElementById('operator-controls').innerHTML = offlineState();
+    return;
+  }
+  _operatorControls = data;
+  _knowledgeEntries = knowledge?.entries || [];
+  renderGlobalOperator(system, activity || [], aiCost, systemStatus);
+  await loadProjectFiles();
+  renderOperatorControls();
+  renderKnowledge();
+  const events = (activity || []).filter(item =>
+    String(item.action_type || '').startsWith('claude_') ||
+    String(item.action_type || '').startsWith('inbox_') ||
+    item.action_type === 'escalation').slice(0, 10);
+  document.getElementById('operator-controls').insertAdjacentHTML('beforeend',
+    '<div class="subhead">Recent Claude and inbox decisions</div><div class="card">' +
+    (events.length ? events.map(item => '<p class="operator-event"><b>' +
+      escHtml(String(item.action_type).replace(/_/g, ' ')) + '</b> · ' +
+      escHtml(item.agent) + ' · ' + escHtml(relTime(item.created_at)) +
+      (item.details?.reason ? '<br><span class="muted">' + escHtml(item.details.reason) + '</span>' : '') +
+      '</p>').join('') : '<p class="muted">No Claude or inbox decisions recorded yet.</p>') + '</div>');
+}
+
+const AUTOMATION_LABELS = {
+  lead_discovery: 'Lead discovery',
+  website_profiling: 'Website profiling',
+  email_draft_generation: 'Email draft generation',
+  outbound_email_sending: 'Outbound email sending',
+  inbox_synchronization: 'Inbox synchronization',
+  claude_email_analysis: 'Claude email analysis',
+  claude_automatic_replies: 'Claude automatic replies',
+  follow_up_automation: 'Follow-up automation',
+  project_file_access: 'Claude project-file access',
+};
+
+function renderGlobalOperator(status, activity, aiCost, systemStatus) {
+  const root = document.getElementById('operator-global');
+  if (!root) return;
+  if (!status) { root.innerHTML = offlineState(); return; }
+  const paused = Boolean(status.pause_all);
+  const automations = status.automations || {};
+  const controls = Object.entries(AUTOMATION_LABELS).map(([key, label]) => {
+    const item = automations[key] || {enabled: false, effective: false};
+    return '<label class="operator-toggle"><input type="checkbox" ' +
+      (item.enabled ? 'checked ' : '') +
+      'onchange="setAutomation(' + jsq(key) + ',this.checked)"> ' +
+      escHtml(label) + '<small class="muted"> · ' +
+      escHtml(item.effective ? 'Active' : paused ? 'Paused by Pause All' : 'Off') +
+      '</small></label>';
+  }).join('');
+  const remote = status.instantly_pause;
+  const remoteNote = remote
+    ? '<p class="' + (remote.failed_campaign_ids?.length ? 'text-bad' : 'muted') + '">' +
+      'Instantly pause recorded: ' + (remote.paused_campaign_ids || []).length +
+      ' campaign(s) paused, ' + (remote.failed_campaign_ids || []).length +
+      ' failed. Campaigns are never automatically resumed; verify the remote state in Instantly.</p>'
+    : '';
+  const model = aiCost?.model || {};
+  const modelIdentity = model.model_id_configured
+    ? 'explicit model ID configured'
+    : 'no explicit model ID';
+  const pricingState = model.pricing_verified ? 'pricing verified' : 'pricing not verified';
+  const aiMessage = aiCost
+    ? '<p class="' + (aiCost.active ? 'muted' : 'text-bad') + '"><b>Paid AI: ' +
+      escHtml(aiCost.state || 'unknown') + '</b> · ' + escHtml(model.provider || 'provider unknown') +
+      ' · ' + escHtml(modelIdentity) + ' · ' + escHtml(pricingState) +
+      (aiCost.message ? '<br>' + escHtml(aiCost.message) : '') + '</p>'
+    : '<p class="text-bad">Paid AI authorization status is unavailable; do not make paid calls.</p>';
+  const systemReady = systemStatus || {};
+  const outbox = systemReady.outbox || {};
+  const inboxSync = systemReady.inbox_sync || {};
+  const sending = systemReady.sending || {};
+  const handoffNotice = status.handoff_notification || {};
+  const primaryOperator = status.primary_operator || {};
+  const handoffStatus = handoffNotice.status === 'configured' && handoffNotice.verified
+    ? 'Configured and verified'
+    : 'NOT CONFIGURED';
+  const outboxInfo = !systemStatus || ['error', 'not_configured'].includes(outbox.state)
+    ? 'unavailable'
+    : String(outbox.pending_review || 0) + ' pending review · ' +
+      String(outbox.approved || 0) + ' approved · ' +
+      String(outbox.sending || 0) + ' sending';
+  const runtime = '<div class="subhead">Readiness</div>' +
+    '<div class="operator-grid">' +
+    '<div><b>Primary operator</b><br><span class="' +
+      (primaryOperator.configured ? 'muted' : 'text-bad') + '">' +
+      escHtml(primaryOperator.name || primaryOperator.problem || 'NOT CONFIGURED') +
+      '</span></div>' +
+    '<div><b>Database</b><br><span class="muted">' +
+      escHtml(systemReady.database?.state || 'unknown') + '</span></div>' +
+    '<div><b>Inbox sync</b><br><span class="muted">' +
+      escHtml(inboxSync.last_result || inboxSync.state || 'not recorded') + '</span></div>' +
+    '<div><b>Outbox</b><br><span class="muted">' +
+      escHtml(outboxInfo) + '</span></div>' +
+    '<div><b>Sending kill switch</b><br><span class="' +
+      (sending.paused ? 'text-bad' : 'muted') + '">' +
+      escHtml(sending.paused ? 'Paused' : sending.state === 'inactive' ? 'Not paused' : 'Unknown') +
+      '</span></div>' +
+    '<div><b>External human-handoff notice</b><br><span class="' +
+      (handoffStatus === 'NOT CONFIGURED' ? 'text-bad' : 'muted') + '">' +
+      escHtml(handoffStatus) +
+      '</span></div></div>' +
+    '<p class="muted">Conversations marked needs_human remain visible in the dashboard after restart. ' +
+      'No external notification destination is configured; the dashboard is the durable handoff destination.</p>' +
+    aiMessage +
+    '<p class="muted">Paid AI status is informational. This panel never authorizes or starts a model call.</p>';
+  const events = activity.filter(item =>
+    String(item.action_type || '').startsWith('operator_') ||
+    String(item.action_type || '').startsWith('project_file_')).slice(0, 8);
+  root.innerHTML = '<div class="card"><div class="section-head"><div><h3>Global controls</h3>' +
+    '<p class="' + (paused ? 'text-bad' : 'muted') + '">' +
+    escHtml(paused ? 'PAUSE ALL is active. New automatic acquisition, drafts, replies, follow-ups, and sends are held.' :
+      'System automation is active according to each permission below.') +
+    '</p></div><div class="page-actions">' +
+    (paused
+      ? '<button class="btn btn-primary" onclick="setGlobalPause(false)">Resume local automations</button>'
+      : '<button class="btn btn-danger" onclick="setGlobalPause(true)">Pause All</button>') +
+    '</div></div>' + remoteNote +
+    '<div class="operator-grid">' + controls + '</div>' +
+    '<p class="muted">Pause All persists across restarts. It does not erase drafts or history, and inbound unsubscribe/suppression checks remain active. Remote Instantly campaigns may require manual verification.</p>' +
+    runtime +
+    '<div class="subhead">Operator activity</div>' +
+    (events.length ? events.map(item => '<p class="operator-event"><b>' +
+      escHtml(String(item.action_type).replace(/_/g, ' ')) + '</b> · ' +
+      escHtml(item.agent) + ' · ' + escHtml(relTime(item.created_at)) +
+      (item.details?.reason ? '<br><span class="muted">' + escHtml(item.details.reason) + '</span>' : '') +
+      '</p>').join('') : '<p class="muted">No operator-control or project-file events yet.</p>') +
+    '</div>';
+}
+
+async function setGlobalPause(paused) {
+  const data = await api('/api/operator/automations', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: paused ? 'pause_all' : 'resume'}),
+  });
+  showToast(data?.success ? (paused ? 'Pause All is active.' : data.message || 'Local automations resumed.')
+    : failMsg(data, data?.local_paused ? 'Local Pause All is active; remote status needs attention.' :
+      'Could not change global pause.'), data?.success ? 'success' : 'error');
+  await loadOperatorCenter();
+}
+
+async function setAutomation(name, enabled) {
+  const data = await api('/api/operator/automations', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({name, enabled}),
+  });
+  if (!data?.success) showToast(failMsg(data, 'Could not change automation permission.'), 'error');
+  await loadOperatorCenter();
+}
+
+async function loadProjectFiles() {
+  const root = document.getElementById('project-file-access');
+  if (!root) return;
+  const data = await api('/api/project-files');
+  if (!data) { root.innerHTML = offlineState(); return; }
+  const sources = data.sources || [];
+  const counts = sources.reduce((result, item) => {
+    result[item.status] = (result[item.status] || 0) + 1;
+    return result;
+  }, {});
+  root.innerHTML = '<div class="card"><div class="section-head"><div><h3>Project files · read only</h3>' +
+    '<p class="muted">Only allowlisted text under the project root is indexed. Hidden, credential-like, database, build, and dependency files are excluded.</p>' +
+    '<p class="muted">' + sources.length + ' indexed records · ' +
+    Object.entries(counts).map(([key, value]) => escHtml(key + ': ' + value)).join(' · ') +
+    '</p></div><button class="btn btn-secondary" onclick="indexProjectFiles()">Refresh index</button></div>' +
+    '<div class="form-row"><div class="form-group"><label class="form-label" for="project-search">Search indexed files</label>' +
+    '<input id="project-search" class="form-input" maxlength="200" placeholder="Search project text"></div>' +
+    '<button class="btn btn-secondary" onclick="searchProjectFiles()">Search</button></div>' +
+    '<div class="form-group"><label class="form-label" for="project-question">Ask about the project</label>' +
+    '<textarea id="project-question" class="form-input" rows="2" maxlength="500" placeholder="Summarize how a workflow works"></textarea></div>' +
+    '<button class="btn btn-secondary" onclick="summarizeProjectFiles()">Summarize with citations</button>' +
+    '<div id="project-file-results"></div></div>';
+}
+
+async function indexProjectFiles() {
+  const data = await api('/api/project-files/index', {method: 'POST'});
+  showToast(data?.success
+    ? 'Index refreshed: ' + data.indexed + ' indexed, ' + data.skipped + ' skipped, ' + data.errors + ' errors.'
+    : failMsg(data, 'Project file indexing failed.'), data?.success ? 'success' : 'error');
+  await loadProjectFiles();
+}
+
+async function searchProjectFiles() {
+  const query = document.getElementById('project-search')?.value || '';
+  const data = await api('/api/project-files/search?q=' + encodeURIComponent(query));
+  if (!data?.results) {
+    showToast(failMsg(data, 'Project file search failed.'), 'error');
+    return;
+  }
+  renderProjectFileResults(data.results);
+}
+
+async function summarizeProjectFiles() {
+  const question = document.getElementById('project-question')?.value || '';
+  const data = await api('/api/project-files/summarize', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({question}),
+  });
+  const root = document.getElementById('project-file-results');
+  if (!data?.success) {
+    showToast(failMsg(data, 'Project summary failed.'), 'error');
+    return;
+  }
+  root.innerHTML = '<div class="inbox-analysis"><b>Project summary</b><p>' +
+    escHtml(data.summary || data.message || '') + '</p>' +
+    (data.sources || []).map(source => '<small>' + escHtml(source.path + ':' +
+      (source.lines || []).join(', ')) + '</small>').join('<br>') + '</div>';
+}
+
+function renderProjectFileResults(results) {
+  const root = document.getElementById('project-file-results');
+  root.innerHTML = results.length ? results.map(result =>
+    '<article class="operator-event"><b>' + escHtml(result.path) + '</b> ' +
+    '<button class="btn btn-ghost btn-sm" onclick="readProjectFile(' + jsq(result.path) + ')">Read indexed file</button>' +
+    result.excerpts.map(excerpt => '<p><small>Line ' + excerpt.line + '</small><br>' +
+      escHtml(excerpt.text) + '</p>').join('') + '</article>').join('')
+    : '<p class="muted">No matching indexed files.</p>';
+}
+
+async function readProjectFile(path) {
+  const data = await api('/api/project-files/read?path=' + encodeURIComponent(path));
+  const root = document.getElementById('project-file-results');
+  if (!data?.content) {
+    showToast(failMsg(data, 'Could not read the indexed file.'), 'error');
+    return;
+  }
+  root.insertAdjacentHTML('beforeend', '<details open><summary>' + escHtml(data.path) +
+    ' · ' + data.size + ' bytes</summary><pre class="project-file-content">' +
+    escHtml(data.content) + '</pre></details>');
+}
+
+function renderOperatorControls() {
+  const root = document.getElementById('operator-controls');
+  const opts = _operatorControls.controls;
+  const categories = _operatorControls.categories || [];
+  const approvals = new Set(opts.approval_categories || []);
+  const allowed = new Set(opts.allowed_categories || []);
+  const checks = (list, selected, key, lockSet) => list.map(category =>
+    '<label class="operator-category"><input type="checkbox" data-category-group="' + key +
+    '" value="' + escHtml(category) + '" ' + (selected.has(category) ? 'checked ' : '') +
+    (lockSet?.includes(category) ? 'disabled ' : '') + 'onchange="saveOperatorCategories(\'' + key + '\')"> ' +
+    escHtml(category.replace(/_/g, ' ')) + '</label>').join('');
+  const replyMode = _operatorControls.reply_autonomy || {mode: 'manual_review'};
+  const modeNames = {
+    manual_review: 'MANUAL REVIEW',
+    first_five: 'FIRST FIVE',
+    guarded_automation: 'GUARDED AUTOMATION',
+  };
+  const reviews = replyMode.recent_reviews || [];
+  const reviewRows = reviews.map(item =>
+    '<p class="operator-event"><b>' + escHtml(item.decision) + '</b> · ' +
+    escHtml(item.category.replace(/_/g, ' ')) + ' · ' +
+    escHtml(item.subject || item.message_id) +
+    (item.reasoning_summary ? '<br><span class="muted">' +
+      escHtml(item.reasoning_summary) + '</span>' : '') +
+    (item.issues?.length ? '<br><span class="text-bad">' +
+      escHtml(item.issues.join('; ')) + '</span>' : '') +
+    '<br><button class="btn btn-ghost btn-sm" onclick="openReviewedInboxMessage(' +
+      jsq(item.message_id) + ')">Open in Inbox</button></p>'
+  ).join('');
+  const modePanel = '<div class="card"><div class="section-head"><div><h3>Reply autonomy</h3>' +
+    '<p><b>' + escHtml(modeNames[replyMode.mode] || 'MANUAL REVIEW') + '</b></p>' +
+    (replyMode.mode === 'first_five'
+      ? '<p class="muted">Successful operator-approved pilot replies: ' +
+        escHtml(String(replyMode.pilot_sent || 0)) + ' / 5. Only confirmed successful sends count.</p>' : '') +
+    (replyMode.pilot_message
+      ? '<p class="text-bad">' + escHtml(replyMode.pilot_message) + '</p>' : '') +
+    '<p class="muted">The second review is a separate model call. Errors, invalid output, and non-PASS results never qualify for automatic sending.</p>' +
+    '</div></div><div class="page-actions">' +
+    '<button class="btn btn-secondary" onclick="setReplyMode(\'manual_review\')">Manual Review</button>' +
+    '<button class="btn btn-secondary" onclick="setReplyMode(\'first_five\')">Start First Five Pilot</button>' +
+    (replyMode.mode === 'first_five'
+      ? '<button class="btn btn-secondary" onclick="resetReplyPilot()">Reset Pilot Counter</button>' : '') +
+    (replyMode.mode === 'guarded_automation'
+      ? '<button class="btn btn-danger" onclick="setReplyMode(\'manual_review\')">Disable Guarded Automation</button>'
+      : '<button class="btn btn-danger" onclick="setReplyMode(\'guarded_automation\')">Enable Guarded Automation</button>') +
+    '</div><div class="subhead">Recent independent reviews</div>' +
+    (reviewRows || '<p class="muted">No reviewed replies yet.</p>') + '</div>';
+  root.innerHTML = modePanel + '<div class="card"><div class="operator-grid">' +
+    '<label class="operator-toggle"><input type="checkbox" ' + (opts.inbox_sync_enabled ? 'checked ' : '') +
+      'onchange="saveOperatorToggle(\'inbox_sync_enabled\',this.checked)"> Sync inbox (safety checks remain active)</label>' +
+    '<label class="operator-toggle"><input type="checkbox" ' + (opts.auto_processing_enabled ? 'checked ' : '') +
+      'onchange="saveOperatorToggle(\'auto_processing_enabled\',this.checked)"> Allow Claude to classify and prepare replies</label>' +
+    '<label class="operator-toggle"><input type="checkbox" ' + (opts.auto_reply_enabled ? 'checked ' : '') +
+      'onchange="saveOperatorToggle(\'auto_reply_enabled\',this.checked)"> Allow eligible replies to send automatically</label></div>' +
+    '<p class="muted">Automatic replies also require Automatic Sending mode, approved knowledge, an eligible category, provider support, and every existing send/compliance gate. Sensitive categories always need a human. Initial cold outreach and follow-ups are separate permissions.</p>' +
+    '<h3>Categories Claude may handle automatically</h3><div class="operator-categories">' +
+      checks(categories, allowed, 'allowed_categories') + '</div>' +
+    '<h3>Categories that always wait for your review</h3><div class="operator-categories">' +
+      checks(categories, approvals, 'approval_categories', _operatorControls.always_requires_human) + '</div>' +
+    '<div class="form-row"><div class="form-group"><label class="form-label" for="operator-tone">Tone</label>' +
+      '<input id="operator-tone" class="form-input" maxlength="160" value="' + escHtml(opts.tone) + '"></div>' +
+      '<div class="form-group"><label class="form-label" for="operator-language">Reply language</label>' +
+      '<select id="operator-language" class="form-input">' + ['auto','en','cs','fr'].map(lang =>
+        '<option value="' + lang + '" ' + (opts.language === lang ? 'selected' : '') + '>' + lang + '</option>').join('') +
+      '</select></div><div class="form-group"><label class="form-label" for="operator-max">Daily auto-reply cap</label>' +
+      '<input id="operator-max" class="form-input" type="number" min="0" max="100" value="' +
+      escHtml(opts.max_auto_replies_per_day) + '"></div>' +
+      '<div class="form-group"><label class="form-label" for="operator-max-interactions">Max automatic replies per conversation</label>' +
+      '<input id="operator-max-interactions" class="form-input" type="number" min="1" max="10" value="' +
+      escHtml(opts.max_auto_interactions_per_conversation) + '"></div>' +
+      '<div class="form-group"><label class="form-label" for="operator-confidence">Minimum generation and review confidence</label>' +
+      '<input id="operator-confidence" class="form-input" type="number" min="0.85" max="1" step="0.01" value="' +
+      escHtml(opts.min_auto_reply_confidence) + '"></div></div>' +
+    '<h3>Approved receipt acknowledgements</h3><div class="form-row">' +
+      ['en','cs','fr'].map(lang => '<div class="form-group"><label class="form-label" for="operator-ack-' + lang + '">' +
+        lang.toUpperCase() + '</label><textarea id="operator-ack-' + lang +
+        '" class="form-input" rows="2" maxlength="500">' +
+        escHtml(opts.acknowledgement_templates?.[lang] || '') +
+        '</textarea></div>').join('') + '</div>' +
+    '<div class="form-group"><label class="form-label" for="operator-rules">Additional guidance (cannot override safety rules)</label>' +
+      '<textarea id="operator-rules" class="form-input" rows="3" maxlength="3000">' +
+      escHtml(opts.additional_rules) + '</textarea></div>' +
+    '<button class="btn btn-primary btn-sm" onclick="saveOperatorTextSettings()">Save Claude settings</button>' +
+    '<div class="subhead">Permissions</div><p class="muted">Read inbox and approved knowledge; classify and draft only when enabled. Cannot edit safety rules or global send limits, read credentials, or bypass the Outbox and delivery gates.</p></div>';
+}
+
+async function setReplyMode(mode) {
+  let confirmation = '';
+  if (mode === 'guarded_automation') {
+    confirmation = window.prompt('Type GUARDED AUTOMATION to explicitly enable this mode:') || '';
+    if (confirmation !== 'GUARDED AUTOMATION') return;
+  }
+  const data = await api('/api/operator/reply-mode', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode, confirmation}),
+  });
+  if (!data?.success) showToast(failMsg(data, 'Could not change reply autonomy.'), 'error');
+  else showToast('Reply mode: ' + mode.replace(/_/g, ' '), 'success');
+  await loadOperatorCenter();
+}
+
+async function resetReplyPilot() {
+  const confirmation = window.prompt('Type RESET PILOT to reset the First Five counter:') || '';
+  if (confirmation !== 'RESET PILOT') return;
+  const data = await api('/api/operator/reply-mode', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: 'reset_pilot', confirmation}),
+  });
+  if (!data?.success) showToast(failMsg(data, 'Could not reset the pilot counter.'), 'error');
+  else showToast('Pilot counter reset and recorded.', 'success');
+  await loadOperatorCenter();
+}
+
+async function openReviewedInboxMessage(id) {
+  goTab('inbox');
+  _inboxFolder = 'needs_attention';
+  await loadInbox();
+  await openInboxMessage(id);
+}
+
+async function saveOperatorToggle(key, value) {
+  const data = await api('/api/operator/controls', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({[key]: value}),
+  });
+  if (!data?.success) showToast(failMsg(data, 'Could not update Claude controls.'), 'error');
+  await loadOperatorCenter();
+}
+
+async function saveOperatorCategories(key) {
+  const selected = [...document.querySelectorAll('[data-category-group="' + key + '"]:checked')]
+    .map(input => input.value);
+  const data = await api('/api/operator/controls', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({[key]: selected}),
+  });
+  if (!data?.success) showToast(failMsg(data, 'Could not update category controls.'), 'error');
+  await loadOperatorCenter();
+}
+
+async function saveOperatorTextSettings() {
+  const data = await api('/api/operator/controls', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      tone: document.getElementById('operator-tone').value,
+      language: document.getElementById('operator-language').value,
+      max_auto_replies_per_day: Number(document.getElementById('operator-max').value),
+      max_auto_interactions_per_conversation:
+        Number(document.getElementById('operator-max-interactions').value),
+      min_auto_reply_confidence:
+        Number(document.getElementById('operator-confidence').value),
+      acknowledgement_templates: Object.fromEntries(['en','cs','fr'].map(lang =>
+        [lang, document.getElementById('operator-ack-' + lang).value])),
+      additional_rules: document.getElementById('operator-rules').value,
+    }),
+  });
+  showToast(data?.success ? 'Claude settings saved.' : failMsg(data, 'Could not save Claude settings.'),
+    data?.success ? 'success' : 'error');
+  await loadOperatorCenter();
+}
+
+function renderKnowledge() {
+  const root = document.getElementById('knowledge-list');
+  if (!_knowledgeEntries.length) {
+    root.innerHTML = '<div class="card"><p class="muted">No knowledge entries yet. Add verified company facts and approve them before Claude can use them.</p></div>';
+    return;
+  }
+  const groups = [
+    ['pending', 'Pending review'],
+    ['approved', 'Approved'],
+    ['rejected', 'Rejected'],
+    ['needs_revision', 'Needs revision'],
+  ];
+  root.innerHTML = groups.map(([status, label]) => {
+    const entries = _knowledgeEntries.filter(entry =>
+      (entry.review_status || 'pending') === status);
+    if (!entries.length) return '';
+    return '<div class="subhead">' + label + ' (' + entries.length + ')</div>' +
+      entries.map(entry => {
+        const history = (entry.review_history || []).map(event =>
+          '<div class="knowledge-history-entry"><b>' + escHtml(event.decision.replace(/_/g, ' ')) +
+          '</b> · ' + escHtml(event.reviewed_by) + ' · ' + escHtml(event.reviewed_at) +
+          (event.note ? '<p>' + escHtml(event.note) + '</p>' : '') +
+          '<small class="muted">Content SHA-256: ' + escHtml(event.content_sha256) +
+          ' · Source SHA-256: ' + escHtml(event.source_sha256 || 'not recorded') +
+          ' · ' + escHtml(event.verification_status) + '</small>' +
+          '<pre class="knowledge-preview">' + escHtml(event.content) + '</pre></div>'
+        ).join('');
+        const statusBadge = status === 'approved' && !entry.source_current
+          ? '<span class="badge t-bad">Approved record · stale source; excluded from AI</span>'
+          : status === 'approved' ? '<span class="badge t-good">Approved</span>'
+          : status === 'rejected' ? '<span class="badge t-bad">Rejected</span>'
+            : status === 'needs_revision'
+              ? '<span class="badge t-waiting">Needs revision</span>'
+              : '<span class="badge t-waiting">Pending review</span>';
+        return '<article class="card knowledge-card"><div><h3>' + escHtml(entry.title) +
+          '</h3><span class="tag">' + escHtml(entry.category) + '</span> ' + statusBadge +
+          '<p class="muted">Verification: ' + escHtml(entry.verification_status || 'unverified') +
+          ' · Source: ' + escHtml(entry.source_current ? 'current' : 'missing or changed') +
+          '</p><p><b>Source reference:</b> ' + escHtml(entry.source_ref || 'none') + '</p>' +
+          '<small class="muted">' + [
+            entry.source_path ? 'Path: ' + entry.source_path : '',
+            entry.source_section ? 'Section: ' + entry.source_section : '',
+            entry.source_sha256 ? 'Source SHA-256: ' + entry.source_sha256 : '',
+            entry.content_sha256 ? 'Content SHA-256: ' + entry.content_sha256 : '',
+            entry.ingested_at ? 'Ingested: ' + entry.ingested_at : '',
+          ].filter(Boolean).map(escHtml).join(' · ') + '</small>' +
+          '<p class="knowledge-preview">' + escHtml(entry.content) + '</p>' +
+          (entry.reviewed_at ? '<small class="muted">Latest decision ' +
+            escHtml(entry.reviewed_at) + ' by ' + escHtml(entry.reviewed_by || 'operator') +
+            '</small>' : '') +
+          (history ? '<details class="knowledge-history"><summary>Version and review history (' +
+            entry.review_history.length + ')</summary>' + history + '</details>' : '') +
+          '</div><div class="page-actions">' +
+          '<button class="btn btn-secondary btn-sm" onclick="editKnowledge(' +
+            jsq(entry.id) + ')">Edit</button>' +
+          '<button class="btn btn-primary btn-sm" onclick="reviewKnowledge(' +
+            jsq(entry.id) + ', \'approve\')" ' +
+            (entry.source_current ? '' : 'disabled title="The source changed or is unavailable."') +
+            '>Approve</button>' +
+          '<button class="btn btn-secondary btn-sm" onclick="reviewKnowledge(' +
+            jsq(entry.id) + ', \'reject\')">Reject</button>' +
+          '<button class="btn btn-secondary btn-sm" onclick="reviewKnowledge(' +
+            jsq(entry.id) + ', \'needs_revision\')">Needs revision</button>' +
+          '<button class="btn btn-secondary btn-sm" onclick="reviewKnowledge(' +
+            jsq(entry.id) + ', \'keep_pending\')">Keep pending</button>' +
+          '<button class="btn btn-ghost btn-sm" onclick="deleteKnowledge(' +
+            jsq(entry.id) + ')">Delete</button></div></article>';
+      }).join('');
+  }).join('') || '<div class="card"><p class="muted">No knowledge entries yet.</p></div>';
+}
+
+async function previewKnowledgeImport() {
+  const root = document.getElementById('knowledge-import-preview');
+  root.innerHTML = '<p class="muted">Reading allowlisted local knowledge source…</p>';
+  const data = await api('/api/knowledge/import-preview');
+  if (!data?.candidates) {
+    root.innerHTML = '<p class="text-bad">' +
+      escHtml(failMsg(data, 'Could not preview local knowledge sources.')) + '</p>';
+    return;
+  }
+  _knowledgePreview = data;
+  renderKnowledgeImport();
+}
+
+function renderKnowledgeImport() {
+  const root = document.getElementById('knowledge-import-preview');
+  const preview = _knowledgePreview;
+  if (!root || !preview) return;
+  const sources = (preview.sources || []).map(source =>
+    '<p><b>' + escHtml(source.path) + '</b> · ' + escHtml(source.status) +
+    ' · ' + (source.present ? 'present' : 'missing') +
+    (source.reason ? '<br><span class="muted">' + escHtml(source.reason) + '</span>' : '') +
+    '</p>').join('');
+  const candidates = (preview.candidates || []).map(candidate =>
+    '<article class="operator-event">' +
+    (candidate.stageable
+      ? '<label><input type="checkbox" class="knowledge-candidate" value="' +
+        escHtml(candidate.candidate_id) + '"> Select</label> ' : '<span class="badge t-bad">Excluded</span> ') +
+    '<b>' + escHtml(candidate.title) + '</b> · ' + escHtml(candidate.category) +
+    '<p>' + escHtml(candidate.content || candidate.excluded_reason) + '</p>' +
+    '<small class="muted">' + escHtml(candidate.source_ref) +
+      ' · Section: ' + escHtml(candidate.source_section) +
+      ' · SHA-256: ' + escHtml(candidate.source_sha256) +
+      ' · Previewed: ' + escHtml(preview.generated_at) +
+      ' · ' + escHtml(candidate.verification_status) + '</small></article>'
+  ).join('');
+  root.innerHTML = '<div class="inbox-analysis"><b>Source audit</b>' + sources +
+    (preview.missing_business_information?.length
+      ? '<p><b>Business details still requiring confirmation:</b> ' +
+        escHtml(preview.missing_business_information.join('; ')) + '</p>' : '') +
+    '<p class="muted">Every staged item remains unverified and pending. Approval requires a separate human review.</p>' +
+    '</div>' + (candidates || '<p class="muted">No candidate excerpts were found.</p>') +
+    (preview.candidates?.some(candidate => candidate.stageable)
+      ? '<button class="btn btn-primary btn-sm" onclick="stageKnowledgeImport()">Stage selected candidates</button>' : '');
+}
+
+async function stageKnowledgeImport() {
+  const candidate_ids = [...document.querySelectorAll('.knowledge-candidate:checked')]
+    .map(input => input.value);
+  if (!candidate_ids.length) {
+    showToast('Select at least one candidate to stage.', 'error');
+    return;
+  }
+  const data = await api('/api/knowledge/import', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({candidate_ids}),
+  });
+  if (!data?.success) {
+    showToast(failMsg(data, 'Could not stage knowledge candidates.'), 'error');
+    return;
+  }
+  showToast(data.staged + ' staged; ' + data.already_present + ' already present. None approved.',
+    'success');
+  await loadOperatorCenter();
+  renderKnowledgeImport();
+}
+
+function editKnowledge(id) {
+  const entry = _knowledgeEntries.find(item => item.id === id);
+  if (!entry) return;
+  document.getElementById('knowledge-id').value = entry.id;
+  document.getElementById('knowledge-title').value = entry.title;
+  document.getElementById('knowledge-category').value = entry.category;
+  document.getElementById('knowledge-content').value = entry.content;
+  document.getElementById('knowledge-source-ref').value = entry.source_ref || '';
+  document.getElementById('knowledge-form-title').textContent = 'Edit knowledge (approval will reset)';
+  document.getElementById('knowledge-title').focus();
+}
+
+function resetKnowledgeForm() {
+  ['knowledge-id','knowledge-title','knowledge-content','knowledge-source-ref'].forEach(
+    id => document.getElementById(id).value = '');
+  document.getElementById('knowledge-category').value = 'general';
+  document.getElementById('knowledge-form-title').textContent = 'Add knowledge';
+}
+
+async function saveKnowledge() {
+  const data = await api('/api/knowledge', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      id: document.getElementById('knowledge-id').value,
+      title: document.getElementById('knowledge-title').value,
+      category: document.getElementById('knowledge-category').value,
+      content: document.getElementById('knowledge-content').value,
+      source_ref: document.getElementById('knowledge-source-ref').value,
+    }),
+  });
+  if (!data?.success) {
+    showToast(failMsg(data, 'Could not save knowledge.'), 'error');
+    return;
+  }
+  showToast('Saved as unapproved. Approve it when you have checked the facts.', 'success');
+  resetKnowledgeForm();
+  loadOperatorCenter();
+}
+
+async function reviewKnowledge(id, decision) {
+  const reviewer = (window.prompt('Your name (recorded with this review):') || '').trim();
+  if (!reviewer) return;
+  let verified = false;
+  if (decision === 'approve') {
+    verified = confirm('I checked this exact content against its cited source and verified every claim. Approve it for customer-facing AI use?');
+    if (!verified) return;
+  }
+  const needsNote = decision === 'reject' || decision === 'needs_revision';
+  const note = window.prompt(
+    needsNote ? 'Record the reason for this decision:' : 'Optional review note:',
+    '',
+  );
+  if (note === null || (needsNote && !note.trim())) return;
+  const data = await api('/api/knowledge/' + encodeURIComponent(id) + '/review', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({decision, reviewed_by: reviewer, verified, note}),
+  });
+  const labels = {
+    approve: 'approved', reject: 'rejected', needs_revision: 'returned for revision',
+    keep_pending: 'kept pending',
+  };
+  showToast(data?.success ? 'Knowledge ' + labels[decision] + '.' :
+    failMsg(data, 'Could not record this review.'), data?.success ? 'success' : 'error');
+  loadOperatorCenter();
+}
+
+async function deleteKnowledge(id) {
+  if (!confirm('Delete this knowledge entry?')) return;
+  const data = await api('/api/knowledge/' + encodeURIComponent(id), {method: 'DELETE'});
+  showToast(data?.success ? 'Knowledge deleted.' : 'Could not delete this entry.',
+    data?.success ? 'success' : 'error');
+  loadOperatorCenter();
 }
 
 // ── Inboxes: the main mailbox and the extra ones you connected ──
@@ -3097,12 +4403,12 @@ loadFunnel();
 loadSetupStatus();
 loadRuns();
 loadTodayActivity();
-loadSellbirdStatus();
+loadSystemStatus();
+checkBackendVersion();
 
 loadLiveStatus();
 
-// Agent status: quick poll (not while locked: it would only be refused)
-setInterval(() => { if (!_locked) loadSellbirdStatus(); }, 8000);
+setInterval(() => { if (!_locked) { loadSystemStatus(); checkBackendVersion(); } }, 8000);
 
 // Live status panel: refreshed while the Today tab is open and visible.
 setInterval(() => {
@@ -3117,6 +4423,8 @@ setInterval(async () => {
   if (!data) return;
   navCount('nav-today', (data.items || []).filter(i => i.tone !== 'good').length);
   navCount('nav-outbox', (data.stats || {}).outbox_pending || 0);
+  const inbox = await api('/api/inbox?folder=inbox&limit=1');
+  if (inbox) navCount('nav-inbox', (inbox.counts || {}).unread || 0);
 }, 20000);
 
 // Data tabs: auto-refresh live views without clobbering anything in progress.
@@ -3130,10 +4438,12 @@ setInterval(() => {
     case 'prospects': loadProspects(); break;
     case 'campaigns': loadCampaigns(); break;
     case 'conversations': loadConversations(); break;
+    case 'inbox': loadInbox(); break;
+    case 'operator': loadOperatorCenter(); break;
     case 'activity': loadActivity(); break;
     case 'inboxes': loadInboxes(); break;
     case 'usage': loadUsage(); break;
-    case 'controls': loadLogs(); break;
+    case 'controls': loadSystemStatus(); break;
   }
 }, 15000);
 

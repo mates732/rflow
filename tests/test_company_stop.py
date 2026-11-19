@@ -10,9 +10,14 @@ import pytest
 
 from sellbird.agents.sender import COLLEAGUE_REPLIED
 from sellbird.state import Company, Prospect
-from tests.test_outbox_native import (  # noqa: F401  (fixture)
-    FakeProvider, InboundMessage, _now_iso, make_handler, make_sender,
-    seed_campaign, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    InboundMessage,
+    _now_iso,
+    make_handler,
+    make_sender,
+    seed_campaign,
+    state,  # noqa: F401
 )
 
 

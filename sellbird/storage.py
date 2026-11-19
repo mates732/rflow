@@ -20,11 +20,14 @@ running the SQLite migrations.
 
 from __future__ import annotations
 
+import os
 import sqlite3
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Any, AsyncIterator, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qs, urlsplit
 
 BUSY_TIMEOUT_SECONDS = 30.0
 ENTRY_POINT_GROUP = "sellbird.storage"
@@ -49,6 +52,29 @@ class StorageBackend(Protocol):
 
 _BACKENDS: dict[str, StorageBackend] = {}
 _ENTRY_POINTS_LOADED = False
+
+
+def database_locator(default: str | Path) -> str:
+    """Choose PostgreSQL when configured and refuse SQLite fallback in production."""
+    dsn = os.environ.get("SELLBIRD_DATABASE_URL", "").strip()
+    production = os.environ.get("SELLBIRD_ENV", "").strip().lower() == "production"
+    if not dsn:
+        if production:
+            raise RuntimeError(
+                "SELLBIRD_DATABASE_URL is required in production; refusing local SQLite."
+            )
+        return str(default)
+
+    parsed = urlsplit(dsn)
+    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+        raise ValueError("SELLBIRD_DATABASE_URL must be a PostgreSQL connection URL.")
+    if production and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        sslmode = parse_qs(parsed.query).get("sslmode", [""])[0].lower()
+        if sslmode != "verify-full":
+            raise ValueError(
+                "Production PostgreSQL connections must set sslmode=verify-full."
+            )
+    return f"pg:{dsn}"
 
 
 def register_backend(prefix: str, backend: StorageBackend) -> None:
@@ -83,6 +109,10 @@ def split(locator) -> tuple[StorageBackend | None, str]:
         # A path, :memory:, or a Windows drive letter (C:\\...).
         return None, text
     _load_entry_points()
+    if prefix == "pg" and prefix not in _BACKENDS:
+        from sellbird.postgres_backend import PostgresBackend
+
+        register_backend(prefix, PostgresBackend())
     backend = _BACKENDS.get(prefix)
     if backend is None:
         raise LookupError(f"no storage backend is registered for '{prefix}:'")
@@ -114,6 +144,24 @@ async def check_schema(locator) -> None:
     backend, name = split(locator)
     if backend is not None:
         await backend.check_schema(name)
+
+
+@contextmanager
+def connect_sync(locator, *, timeout: float = BUSY_TIMEOUT_SECONDS):
+    """Open a synchronous connection for legacy read-only report helpers."""
+    backend, name = split(locator)
+    if backend is None:
+        uri = Path(name).expanduser().resolve().as_uri() + "?mode=ro"
+        db = sqlite3.connect(uri, uri=True, timeout=timeout)
+    else:
+        connector = getattr(backend, "connect_sync", None)
+        if connector is None:
+            raise TypeError("the configured storage backend has no synchronous connector")
+        db = connector(name, timeout=timeout)
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 def exists(locator) -> bool:

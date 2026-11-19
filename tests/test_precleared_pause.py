@@ -15,12 +15,13 @@ import json
 import os
 import tempfile
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 import pytest_asyncio
 
+from sellbird.agents.sender import ADDRESS_RETRY_AFTER, DOMAINS_FAILING_TO_PAUSE
 from sellbird.integrations.precleared import (
     BUY_URL,
     STATUS_KEY,
@@ -28,9 +29,7 @@ from sellbird.integrations.precleared import (
     hold_message,
 )
 from sellbird.state import RECHECK_PREFIX, StateManager
-from sellbird.agents.sender import ADDRESS_RETRY_AFTER, DOMAINS_FAILING_TO_PAUSE
 from tests.test_outbox_native import FakeProvider, make_sender, seed_prospect
-from tests.test_send_window import WED_0200, approved, pin_now, seed_at, window_sender
 from tests.test_precleared import (
     CONSENT_BODY,
     OK_BODY,
@@ -40,6 +39,7 @@ from tests.test_precleared import (
     queue,
     with_check,
 )
+from tests.test_send_window import WED_0200, approved, pin_now, seed_at, window_sender
 
 JANE = "jane@acme.example"
 SAM = "sam@beta.example"
@@ -86,7 +86,7 @@ async def send_at(state, email):
 
 async def make_due_again(state):
     """Let time pass until moved-back emails are due again."""
-    past = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(tzinfo=None).isoformat()
+    past = (datetime.now(UTC) - timedelta(minutes=1)).replace(tzinfo=None).isoformat()
     for item in await state.get_outbox(status="approved", limit=500):
         await state.update_outbox_item(item["id"], send_at=past)
 
@@ -220,7 +220,7 @@ async def test_an_address_precleared_cant_check_is_moved_back_and_the_rest_go(st
         httpx.Response(status, json={"error": "invalid_request"}) if email == refused
         else httpx.Response(200, json=OK_BODY))))
 
-    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    before = datetime.now(UTC).replace(tzinfo=None)
     await sender._drain_due()
 
     assert calls == [refused, SAM]
@@ -281,7 +281,7 @@ async def test_failures_at_two_domains_in_a_row_pause_checks_and_say_so(state):
     hold = await stored_hold(state)
     assert hold["kind"] == "unavailable" and "HTTP 500" in hold["reason"]
     assert hold["waiting"] == 12
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     moved = [e for e in emails if await send_at(state, e) > now]
     assert moved == emails[:2]  # the rest keep their place
 
@@ -359,7 +359,7 @@ async def test_an_address_in_two_campaigns_is_asked_once_a_cycle(state):
         httpx.Response(500, text="server error") if email == refused
         else httpx.Response(200, json=OK_BODY))))
 
-    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    before = datetime.now(UTC).replace(tzinfo=None)
     await sender._drain_due()
 
     assert calls == [refused, SAM]
@@ -425,7 +425,7 @@ async def test_a_busy_server_stops_checks_for_the_cycle(state, status):
     sender = with_check(make_sender(state, FakeProvider()), recording(
         calls, lambda email: httpx.Response(status, text="upstream busy")))
 
-    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    before = datetime.now(UTC).replace(tzinfo=None)
     await sender._drain_due()
 
     assert calls == [JANE]
@@ -455,7 +455,7 @@ async def test_a_network_error_stops_checks_for_the_cycle(state, error):
 
     assert len(calls) == 1
     # A connection that fails or drops says nothing about the address.
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     assert all(datetime.fromisoformat(i["send_at"]) <= now
                for i in await state.get_outbox(status="approved"))
 
@@ -549,7 +549,7 @@ async def test_follow_ups_behind_a_page_of_waiting_first_emails_still_go(state):
     await store(state, SAM, OK_BODY)
     first = await queue(state, sam, to=SAM, step=1)
     await state.update_outbox_item(first, status="sent",
-                                   sent_at=(datetime.now(timezone.utc) - timedelta(days=5))
+                                   sent_at=(datetime.now(UTC) - timedelta(days=5))
                                    .replace(tzinfo=None).isoformat())
     await queue(state, sam, to=SAM, step=2)
     calls = []
@@ -564,7 +564,7 @@ async def test_follow_ups_behind_a_page_of_waiting_first_emails_still_go(state):
 
 @pytest.mark.asyncio
 async def test_an_answer_that_never_finishes_holds_cold_email(state, monkeypatch):
-    import sellbird.integrations.precleared as precleared
+    from sellbird.integrations import precleared
 
     monkeypatch.setattr(precleared, "TOTAL_TIMEOUT", 0.05)
 
@@ -754,7 +754,7 @@ async def test_waiting_count_matches_cache_rejection(state, corruption):
     await state.set_setting(key, json.dumps(entry))
     client = PreclearedClient("GB")
     assert await client.cached(JANE, state) is None
-    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    now = datetime.now(UTC).replace(tzinfo=None).isoformat()
     assert await state.count_due_cold_outbox(now, stored_verdicts=client.stored_verdicts()) == 1
 
 
@@ -800,7 +800,7 @@ async def test_the_count_of_email_waiting_on_the_check(state):
     await PreclearedClient("US", transport=mock_status(200, OK_BODY)).clear(address["other"], state)
     key = "precleared:" + address["old"]
     entry = json.loads(await state.get_setting(key))
-    entry["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    entry["checked_at"] = (datetime.now(UTC) - timedelta(days=31)).isoformat()
     await state.set_setting(key, json.dumps(entry))
     await state.set_setting("precleared:" + address["bad"], "not json")
     items = {i["to_email"]: i["id"] for i in await state.get_outbox(limit=50)}
@@ -808,7 +808,7 @@ async def test_the_count_of_email_waiting_on_the_check(state):
         await state.update_outbox_item(items[address[name]], send_at="2999-01-01T00:00:00",
                                        error=RECHECK_PREFIX + "2999-01-01 00:00 UTC: test")
     await state.update_outbox_item(items[address["later"]], send_at="2999-01-01T00:00:00")
-    now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    now = datetime.now(UTC).replace(tzinfo=None).isoformat()
 
     waiting = await state.count_due_cold_outbox(
         now, stored_verdicts=client.stored_verdicts(), moved_back_prefix=RECHECK_PREFIX)

@@ -13,7 +13,7 @@ import pytest
 
 from sellbird.agents.writer import Writer
 from sellbird.models.prospect import Prospect
-from tests.test_writer_retry import GOOD, FakeBrain, state, status  # noqa: F401  (state is a fixture)
+from tests.test_writer_retry import GOOD, FakeBrain, state, status  # noqa: F401
 
 
 def config(min_write_score=None):
@@ -42,7 +42,7 @@ def test_the_option_defaults_to_zero():
 
 
 @pytest.mark.asyncio
-async def test_prospects_below_the_threshold_are_left_new(state, caplog):
+async def test_prospects_below_the_threshold_are_left_new(state, caplog, approved_product_knowledge):
     low = await add(state, 1, 30)
     high = await add(state, 2, 80)
     brain = FakeBrain(reply=GOOD)
@@ -64,7 +64,74 @@ async def test_nothing_above_the_threshold_means_no_model_call(state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("threshold", [None, 0])
-async def test_zero_or_unset_writes_for_everyone(state, threshold):
+async def test_zero_or_unset_writes_for_everyone(state, threshold, approved_product_knowledge):
     low = await add(state, 1, 0)
     await Writer(FakeBrain(reply=GOOD), state, config(threshold), None).run()
     assert await status(state, low) == "queued"
+
+
+@pytest.mark.asyncio
+async def test_personal_writer_receives_full_recent_company_and_contact_history(
+    state, approved_product_knowledge, monkeypatch,
+):
+    prospect_id = await add(state, 30, 80)
+    prospect = await state.get_prospect(prospect_id)
+    context = {
+        "eligible": True, "blockers": [],
+        "profile": {"summary": "Current verified profile"},
+        "profile_facts": [{
+            "fact_key": "service", "value_json": '"Fictional service"',
+            "classification": "verified",
+        }],
+        "profile_history": [{
+            "version": 1, "profile_json": '{"summary":"Earlier verified profile"}',
+            "source": "website", "source_url": "https://example.test/about",
+            "created_at": "2026-01-01T00:00:00",
+        }],
+        "messages": [{
+            "id": f"message-{index:02}", "direction": "outbound",
+            "subject": f"subject-{index:02}", "body": f"body-{index:02}",
+            "sent_at": f"2026-01-01T00:{index:02}:00",
+        } for index in range(25)],
+        "inbox_history": [{
+            "id": "inbox-reply", "subject": "customer reply",
+            "body": "The latest fictional reply", "received_at": "2026-01-02T00:00:00",
+        }],
+        "outbox_history": [{
+            "id": "pending-follow-up", "subject": "pending follow-up",
+            "body": "A draft awaiting review", "status": "pending_review",
+            "created_at": "2026-01-03T00:00:00",
+        }],
+        "conversations": [{
+            "id": "conversation-1", "intent": "question",
+            "stage": "qualifying", "status": "needs_human",
+            "updated_at": "2026-01-04T00:00:00",
+        }],
+    }
+
+    async def get_context(_prospect_id):
+        return context
+
+    monkeypatch.setattr("sellbird.agents.writer.manages_schema", lambda _path: True)
+    monkeypatch.setattr(state, "get_outreach_context_for_draft", get_context)
+
+    class PromptBrain:
+        prompt = ""
+
+        def load_prompt(self, *_args, **_kwargs):
+            return "writer prompt"
+
+        async def think_json(self, prompt, **_kwargs):
+            self.prompt = prompt
+            return {"subject": "quick question", "body": "A fictional question?"}
+
+    brain = PromptBrain()
+    writer = Writer(brain, state, config(), None)
+    writer.skills = ""
+    writer.email_rules = ""
+    assert await writer._write_personal_email(prospect)
+    for expected in (
+        "body-00", "body-24", "customer reply",
+        "pending follow-up", "needs_human", "Earlier verified profile",
+    ):
+        assert expected in brain.prompt

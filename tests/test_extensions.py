@@ -115,7 +115,9 @@ async def test_tick_steps_run_in_order_and_never_stop_each_other(registry):
 async def test_the_heartbeat_runs_tick_steps_each_cycle(registry, monkeypatch, tmp_path):
     from sellbird.state import StateManager
     from tests.test_prospecting_stall import (
-        _draft_and_open_conversation, _instantly_with_a_draft_and_an_open_conversation)
+        _draft_and_open_conversation,
+        _instantly_with_a_draft_and_an_open_conversation,
+    )
 
     state = StateManager(str(tmp_path / "s.db"))
     await state.init_db()
@@ -135,7 +137,7 @@ async def test_the_heartbeat_runs_tick_steps_each_cycle(registry, monkeypatch, t
 # ── commands ──
 
 def test_an_extension_command_runs_from_the_cli(registry, monkeypatch, capsys):
-    import sellbird.cli as cli
+    from sellbird import cli
 
     def configure(parser):
         parser.add_argument("--who", default="world")
@@ -148,7 +150,7 @@ def test_an_extension_command_runs_from_the_cli(registry, monkeypatch, capsys):
 
 
 def test_an_extension_cannot_take_a_built_in_command(registry, monkeypatch):
-    import sellbird.cli as cli
+    from sellbird import cli
 
     registry.add_cli_command("status", lambda p: (lambda args: None))
     monkeypatch.setattr(sys, "argv", ["sellbird", "status"])

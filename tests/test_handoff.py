@@ -114,16 +114,29 @@ async def test_the_classifier_knows_the_offer_it_can_say_yes_to(state):
 
 
 @pytest.mark.asyncio
+async def test_an_unrecognized_intent_is_escalated_for_human_review(state):
+    handler, brain, prospect = await _setup(state)
+    brain.text_reply = "maybe, it depends"
+
+    assert await handler._classify_intent("Maybe, it depends.", prospect) == "escalate"
+
+
+@pytest.mark.asyncio
 async def test_a_yes_is_handed_off_once_and_the_reply_carries_the_answer(state, stdio_handoff):
     handler, brain, prospect = await _setup(state, stdio_handoff)
     first = await handler._hand_off_once(prospect, "Sure, send it")
     again = await handler._hand_off_once(prospect, "Sure, send it")
     assert first["ok"] and again == first   # stored: a retry never builds twice
     convo = Conversation(id="c", prospect_id=prospect.id, stage="engaged",
-                         thread=[Message(sender="prospect", content="Sure, send it")])
+                         thread=[
+                             Message(sender="sellbird",
+                                     content="We can make your new site, free until you launch it."),
+                             Message(sender="prospect", content="Sure, send it"),
+                         ])
     await handler._generate_response("accepted_offer", "Sure, send it", prospect, convo, handoff=first)
     prompt = brain.prompts[-1]
-    assert "They said yes to your offer (your new site, free until you launch it)" in prompt
+    assert "your new site, free until you launch it" in prompt
+    assert "They accepted the offer already in the conversation" in prompt
     assert "https://preview.example/summit-roofing" in prompt
     assert "https://cal.example/sellbird/15" not in prompt   # no meeting ask on top
 

@@ -2,10 +2,10 @@
 
 import asyncio
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
 from sellbird.state import StateManager
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 def _sql(db, query, params=()):
@@ -16,8 +16,8 @@ def _sql(db, query, params=()):
 
 def test_trend_counts_each_day_and_fills_gaps_with_zero(client):
     asyncio.run(StateManager(str(client.db_path)).init_db())
-    today = datetime.now(timezone.utc).date()  # stored times are UTC
-    d = lambda n: (today - timedelta(days=n)).isoformat() + "T10:00:00"  # noqa: E731
+    today = datetime.now(UTC).date()  # stored times are UTC
+    d = lambda n: (today - timedelta(days=n)).isoformat() + "T10:00:00"
     for n, day in enumerate((0, 0, 2)):
         _sql(client.db_path, "INSERT INTO prospects (id, first_name, status, created_at) "
              "VALUES (?, 'A', 'new', ?)", (f"p{n}", d(day)))
@@ -44,7 +44,7 @@ def test_trend_days_are_bounded(client):
 
 def test_trend_counts_days_in_the_viewers_time_zone(client):
     asyncio.run(StateManager(str(client.db_path)).init_db())
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # 3 hours ago UTC is "today" in UTC but, 10 hours west, belongs to whatever
     # local day it was then; compute the expected local day the same way.
     stamp = (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S")

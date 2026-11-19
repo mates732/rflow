@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="referrer" content="same-origin">
-<title>Sellbird</title>
+<title>R Flow</title>
 <!-- First, so the token leaves the address bar before anything else runs. -->
 <script src="/static/auth.js"></script>
 <link rel="stylesheet" href="/static/app.css">
@@ -71,8 +71,8 @@
 
 <aside class="sidebar">
   <div class="brand">
-    <h1 class="brand-lockup"><a href="https://sellbird.ai" target="_blank" rel="noopener" title="sellbird.ai"><svg viewBox="0 0 1040 640" aria-hidden="true"><path fill="currentColor" d="M83 0C246 47 417 91 562 157C676 209 759 258 744 314C813 257 896 239 954 301L1034 324L944 359C837 473 731 548 563 524C506 516 464 513 427 519L0 631L407 406L224 213L555 300L420 428L663 315L630 281C407 229 264 237 83 0Z"/></svg><span>sellbird</span></a></h1>
-    <div class="tagline">Make the first move.</div>
+    <h1 class="brand-lockup"><a href="#today" title="R Flow" onclick="showTab('today');return false"><svg viewBox="0 0 1040 640" aria-hidden="true"><path fill="currentColor" d="M83 0C246 47 417 91 562 157C676 209 759 258 744 314C813 257 896 239 954 301L1034 324L944 359C837 473 731 548 563 524C506 516 464 513 427 519L0 631L407 406L224 213L555 300L420 428L663 315L630 281C407 229 264 237 83 0Z"/></svg><span>R Flow</span></a></h1>
+    <div class="tagline">Your sales operations.</div>
   </div>
 
   <nav aria-label="Sections">
@@ -80,6 +80,7 @@
       <div class="nav-label">Work</div>
       <button class="active" onclick="showTab('today', this)"><svg class="icon" aria-hidden="true"><use href="#i-today"/></svg><span class="label">Today</span><span class="nav-count" id="nav-today"></span></button>
       <button onclick="showTab('company', this)"><svg class="icon" aria-hidden="true"><use href="#i-company"/></svg><span class="label">Your company</span><span class="nav-count" id="nav-company"></span></button>
+      <button onclick="showTab('inbox', this)"><svg class="icon" aria-hidden="true"><use href="#i-inboxes"/></svg><span class="label">Inbox</span><span class="nav-count" id="nav-inbox"></span></button>
       <button onclick="showTab('outbox', this)"><svg class="icon" aria-hidden="true"><use href="#i-outbox"/></svg><span class="label">Outbox</span><span class="nav-count" id="nav-outbox"></span></button>
       <button onclick="showTab('inboxes', this)"><svg class="icon" aria-hidden="true"><use href="#i-inboxes"/></svg><span class="label">Inboxes</span></button>
       <button onclick="showTab('conversations', this)"><svg class="icon" aria-hidden="true"><use href="#i-conversations"/></svg><span class="label">Conversations</span><span class="nav-count" id="nav-conversations"></span></button>
@@ -88,6 +89,7 @@
       <div class="nav-label">Pipeline</div>
       <button onclick="showTab('signals', this)"><svg class="icon" aria-hidden="true"><use href="#i-signals"/></svg><span class="label">Signals</span><span class="nav-count" id="nav-signals"></span></button>
       <button onclick="showTab('discover', this)"><svg class="icon" aria-hidden="true"><use href="#i-discover"/></svg><span class="label">Discover</span></button>
+      <button onclick="showTab('acquisition', this)"><svg class="icon" aria-hidden="true"><use href="#i-controls"/></svg><span class="label">Acquisition</span></button>
       <button onclick="showTab('companies', this)"><svg class="icon" aria-hidden="true"><use href="#i-companies"/></svg><span class="label">Companies</span></button>
       <button onclick="showTab('prospects', this)"><svg class="icon" aria-hidden="true"><use href="#i-contacts"/></svg><span class="label">Contacts</span></button>
       <button onclick="showTab('campaigns', this)"><svg class="icon" aria-hidden="true"><use href="#i-campaigns"/></svg><span class="label">Campaigns</span></button>
@@ -95,8 +97,9 @@
     <div class="nav-group">
       <div class="nav-label">System</div>
       <button onclick="showTab('activity', this)"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg><span class="label">Activity</span></button>
+      <button onclick="showTab('operator', this)"><svg class="icon" aria-hidden="true"><use href="#i-controls"/></svg><span class="label">Claude &amp; Knowledge</span></button>
       <button onclick="showTab('usage', this)"><svg class="icon" aria-hidden="true"><use href="#i-usage"/></svg><span class="label">Usage</span></button>
-      <button onclick="showTab('controls', this)"><svg class="icon" aria-hidden="true"><use href="#i-controls"/></svg><span class="label">Controls</span></button>
+      <button onclick="showTab('controls', this)"><svg class="icon" aria-hidden="true"><use href="#i-controls"/></svg><span class="label">System</span></button>
       <button onclick="showTab('settings', this)"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span class="label">Settings</span></button>
       <button onclick="showTab('help', this)"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg><span class="label">Help</span></button>
     </div>
@@ -249,6 +252,36 @@
   <div id="discover-result"></div>
 </div>
 
+<!-- Acquisition: explicit, one-off operations -->
+<div id="acquisition" class="section">
+  <div class="section-head">
+    <div>
+      <h2>Acquisition control</h2>
+      <p>Each Go runs one bounded stage on request. Drafts are not sent; sending remains behind its independent approval and authorization controls.</p>
+    </div>
+    <button class="btn btn-ghost" onclick="loadAcquisition()">Refresh</button>
+  </div>
+  <div id="acquisition-status" class="acquisition-status"></div>
+  <div class="card acq-engine">
+    <div class="acq-engine-head">
+      <div>
+        <h2>Manual acquisition engine</h2>
+        <p class="desc">Go chooses the next eligible stage: discovery, profiling, public email collection, verification, or draft preparation.</p>
+      </div>
+      <div class="btn-group acq-actions">
+        <button class="btn btn-primary" id="acq-go" onclick="runAcquisition('next')">Go · Next stage</button>
+        <button class="btn btn-secondary" id="acq-pause" onclick="runAcquisition('pause')" disabled>Pause</button>
+        <button class="btn btn-secondary" id="acq-resume" onclick="runAcquisition('resume')" disabled>Resume</button>
+        <button class="btn btn-danger" id="acq-stop" onclick="runAcquisition('stop')" disabled>Stop</button>
+      </div>
+    </div>
+    <div id="acq-progress"></div>
+    <div id="acq-metrics" class="acq-metrics"></div>
+    <div id="acq-last-run" class="inset"></div>
+    <div id="acq-legacy-schedule" class="muted acq-schedule-note"></div>
+  </div>
+</div>
+
 <!-- Companies -->
 <div id="companies" class="section">
   <div class="section-head"><div><h2>Companies</h2><p>Organizations Sellbird has researched, best fit first. Click a row to see its contacts.</p></div>
@@ -289,10 +322,70 @@
   <div id="outbox-list"></div>
 </div>
 
+<!-- R Flow Inbox -->
+<div id="inbox" class="section">
+  <div class="section-head">
+    <div><h2>Inbox</h2><p>Messages are synced and deduplicated locally. Claude and outbound replies remain off unless separately enabled.</p></div>
+    <div class="page-actions"><button class="btn btn-primary" onclick="syncInbox()">Sync inbox</button></div>
+  </div>
+  <div id="inbox-sync-status"></div>
+  <div class="toolbar">
+    <div class="segmented" role="group" aria-label="Inbox folders">
+      <button class="on" aria-pressed="true" data-inbox-folder="inbox" onclick="setInboxFolder('inbox')">Inbox</button>
+      <button aria-pressed="false" data-inbox-folder="sent" onclick="setInboxFolder('sent')">Sent</button>
+      <button aria-pressed="false" data-inbox-folder="archived" onclick="setInboxFolder('archived')">Archived</button>
+      <button aria-pressed="false" data-inbox-folder="needs_attention" onclick="setInboxFolder('needs_attention')">Needs attention</button>
+    </div>
+    <input class="form-input" id="inbox-search" type="search" placeholder="Search messages, contacts, companies"
+           oninput="scheduleInboxSearch()" aria-label="Search inbox">
+    <label class="check-line"><input id="inbox-unread" type="checkbox" onchange="loadInbox()">Unread only</label>
+  </div>
+  <div class="inbox-layout">
+    <div id="inbox-list" class="inbox-list"></div>
+    <div id="inbox-detail" class="inbox-detail card"><p class="muted">Choose a message to read it.</p></div>
+  </div>
+</div>
+
 <!-- Conversations -->
 <div id="conversations" class="section">
   <div class="section-head"><div><h2>Conversations</h2><p>Every reply, and how Sellbird handled it.</p></div></div>
   <div id="conversations-list"></div>
+</div>
+
+<!-- Claude and operator configuration -->
+<div id="operator" class="section">
+  <div class="section-head">
+    <div><h2>Operator Control Center</h2><p>Pause automated work, manage independent permissions, review activity, and control Claude and approved knowledge.</p></div>
+  </div>
+  <div id="operator-global"></div>
+  <div id="project-file-access"></div>
+  <div id="operator-controls"></div>
+  <div class="subhead">Knowledge sources and review</div>
+  <div class="card">
+    <div class="section-head"><div><h3>Review local knowledge excerpts</h3>
+      <p class="muted">Preview excerpts from the preserved local skill. Staging never approves a claim or makes it available to Claude.</p>
+    </div><button class="btn btn-secondary" onclick="previewKnowledgeImport()">Preview sources</button></div>
+    <div id="knowledge-import-preview"></div>
+  </div>
+  <div class="subhead">Knowledge library</div>
+  <div id="knowledge-list"></div>
+  <div class="card">
+    <h3 id="knowledge-form-title">Add knowledge</h3>
+    <input type="hidden" id="knowledge-id">
+    <div class="form-row">
+      <div class="form-group"><label class="form-label" for="knowledge-title">Title</label>
+        <input id="knowledge-title" class="form-input" maxlength="200"></div>
+      <div class="form-group"><label class="form-label" for="knowledge-category">Category</label>
+        <input id="knowledge-category" class="form-input" maxlength="50" value="general"></div>
+    </div>
+    <div class="form-group"><label class="form-label" for="knowledge-content">Fact or instruction</label>
+      <textarea id="knowledge-content" class="form-input" rows="6" maxlength="20000"></textarea></div>
+    <div class="form-group"><label class="form-label" for="knowledge-source-ref">Source reference</label>
+      <input id="knowledge-source-ref" class="form-input" maxlength="1000"
+        placeholder="URL, document and page, or operator-confirmed source"></div>
+    <div class="page-actions"><button class="btn btn-primary" onclick="saveKnowledge()">Save as unapproved</button>
+      <button class="btn btn-secondary" onclick="resetKnowledgeForm()">Clear</button></div>
+  </div>
 </div>
 
 <!-- Inboxes -->
@@ -328,7 +421,7 @@
 <div id="settings" class="section">
   <div class="section-head"><div><h2>Settings</h2><p>Credentials are stored locally in <code>.env</code> and never sent anywhere except the services themselves.</p></div></div>
 
-  <div class="subhead">Sending</div>
+  <div class="subhead">Automatic Email Sending</div>
   <div id="sending-mode-card"></div>
 
   <div class="subhead">Email provider <span class="hint">Active: <b id="active-provider">…</b> &middot; set <code>channels.email.provider</code> in <code>sellbird.yaml</code> to gmail, microsoft, smtp or instantly</span></div>
@@ -473,26 +566,16 @@
   </div>
 </div>
 
-<!-- Controls -->
+<!-- System overview -->
 <div id="controls" class="section">
-  <div class="section-head"><div><h2>Controls</h2><p>Start and stop Sellbird's heartbeat loop, and watch what it's doing.</p></div></div>
-  <div class="control-panel">
-    <div class="card">
-      <h2>Agent</h2>
-      <div class="status-big" id="control-status">
-        <div class="dot stopped" id="control-dot"></div>
-        <span class="label stopped" id="control-label">Stopped</span>
-      </div>
-      <div class="status-meta" id="control-meta"></div>
-      <div class="btn-group">
-        <button class="btn btn-primary" id="btn-start" onclick="startSellbird()">Start Sellbird</button>
-        <button class="btn btn-danger" id="btn-stop" onclick="stopSellbird()" style="display:none">Stop Sellbird</button>
-      </div>
-    </div>
-    <div class="card">
-      <h2>Recent logs <button class="btn btn-ghost btn-sm" onclick="loadLogs()" style="margin-left:auto"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button></h2>
-      <div class="log-viewer" id="log-viewer">No logs yet. Start Sellbird to see activity.</div>
-    </div>
+  <div class="section-head">
+    <div><h2>R Flow system</h2><p>Live status of the local application, its database, and operator-controlled services.</p></div>
+    <button class="btn btn-ghost" onclick="loadSystemStatus()">Refresh</button>
+  </div>
+  <div id="system-status-grid" class="acquisition-status" aria-live="polite"></div>
+  <div class="card" style="margin-top:16px">
+    <h2>Recent system events</h2>
+    <div id="system-events" class="timeline"></div>
   </div>
 </div>
 
@@ -501,17 +584,17 @@
   <div class="section-head"><div><h2>Help</h2><p>What Sellbird is, how it works, and how to fix the usual problems.</p></div></div>
 
   <div class="help-section">
-    <h2>What is Sellbird?</h2>
-    <p>Sellbird is an open-source outreach platform. Once set up, Sellbird runs on its own: finds people who match your ideal customer, writes personalized cold emails, sends them through your email platform, reads every reply, handles objections, and works toward booking a meeting. You review everything through this dashboard.</p>
-    <p>Sellbird runs on your Claude Max subscription (or, if you opt in, your ChatGPT plan through Codex), so there are no extra AI costs. Everything stays on your machine in one folder.</p>
+    <h2>What is R Flow?</h2>
+    <p>R Flow is a local application for sales operations: company research, customer communication, Inbox, Claude-assisted reply drafts, the Outbox and human approval. Its Python package and SQLite schema retain their historical internal names for compatibility; the product does not depend on a Sellbird agent process.</p>
+    <p>The local dashboard is the application backend and opens the existing SQLite database. Claude runs only for an operator-requested task. Background acquisition, automatic analysis and automatic replies are not started when R Flow opens.</p>
   </div>
 
   <div class="help-section">
     <h2>Getting started</h2>
     <p>There are three things to do:</p>
-    <pre>1. Go to the Settings tab and connect an email provider (Gmail recommended)
-2. Train Sellbird on your product (through Claude or the command line)
-3. Go to the Controls tab and click Start</pre>
+    <pre>1. Connect the existing email provider in Inboxes
+2. Review Pause All and the reply autonomy mode in Claude &amp; Knowledge
+3. Start research or draft generation explicitly from Acquisition</pre>
     <p>Today shows exactly what's done and what still needs to happen.</p>
   </div>
 

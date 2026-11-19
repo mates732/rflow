@@ -72,7 +72,7 @@ import logging
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -288,7 +288,7 @@ class PreclearedClient:
         name = _name(name, MAX_RECIPIENT_NAME)
         try:
             result = await self._check(email, _country(country), company, name)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             # A failure nobody planned for holds cold email and pauses checks
             # (it may well happen for every address); it never stops the cycle.
             return Clearance(allowed=False, held=True, pause_checks=True, retry_address=True,
@@ -331,7 +331,7 @@ class PreclearedClient:
                 attempts = 0
             else:
                 if at.tzinfo is None:
-                    at = at.replace(tzinfo=timezone.utc)
+                    at = at.replace(tzinfo=UTC)
                 if _utcnow() - at > timedelta(days=CACHE_DAYS):
                     attempts = 0
         attempts += 1
@@ -434,7 +434,7 @@ class PreclearedClient:
             return Clearance(allowed=False, held=True, pause_checks=True, retry_address=slow,
                              hold_kind="unavailable",
                              reason=self._redact(f"Precleared unreachable: {e}"))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return Clearance(allowed=False, held=True, pause_checks=True, retry_address=True,
                              hold_kind="unavailable",
                              reason="Precleared took too long to answer")
@@ -664,7 +664,7 @@ def _from_cache(raw: str, inputs: str) -> Clearance | None:
     except (KeyError, ValueError, TypeError):
         return None
     if checked_at.tzinfo is None:
-        checked_at = checked_at.replace(tzinfo=timezone.utc)
+        checked_at = checked_at.replace(tzinfo=UTC)
     if _utcnow() - checked_at > timedelta(days=CACHE_DAYS):
         return None
     return Clearance(
@@ -736,7 +736,7 @@ def create_free_key(email: str, country: str = "",
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 # ── Holds: what `sellbird status` and the Today page show ──
@@ -771,7 +771,7 @@ async def record_hold(state, clearance: Clearance, waiting: int) -> None:
             "url": _clean(clearance.fix_url), "waiting": max(1, int(waiting)),
             "since": since or now, "at": now,
         }))
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         logger.warning(f"Precleared: failed to record the hold: {e}")
 
 
@@ -780,7 +780,7 @@ async def clear_hold(state) -> None:
     try:
         if parse_status(await state.get_setting(STATUS_KEY)).get("status") == "held":
             await state.set_setting(STATUS_KEY, "")
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         logger.warning(f"Precleared: failed to clear the hold: {e}")
 
 
@@ -811,7 +811,7 @@ async def current_hold(state, config=None) -> dict:
     except (TypeError, ValueError):
         return {}
     if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
+        at = at.replace(tzinfo=UTC)
     if _utcnow() - at > STATUS_MAX_AGE:
         return {}
     return {k: _clean(v) if isinstance(v, str) else v for k, v in status.items()}

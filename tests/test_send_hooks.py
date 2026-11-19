@@ -1,21 +1,30 @@
 """Send hooks: what an extension may add to the decision to send, and to the email."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
 from sellbird import extensions
 from sellbird.integrations.mail_provider import SendResult
 from sellbird.send_hooks import (
-    NO_HEADERS_HOLD, Cancel, Hold, SendCheck, SendHookError, extra_headers, first_verdict,
+    NO_HEADERS_HOLD,
+    Cancel,
+    Hold,
+    SendCheck,
+    SendHookError,
+    extra_headers,
+    first_verdict,
 )
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 
 def _now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 @pytest.fixture
@@ -36,10 +45,14 @@ class HeaderProvider(FakeProvider):
 
 async def _queued(state, email="jane@acme.com", kind="sequence"):
     pid = await seed_prospect(state, email=email)
-    return await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email=email, subject="hello there",
-        body="A short, plain note. Question?", send_at=_now_iso(), status="approved",
+        body="A short, plain note. Question?", send_at=_now_iso(),
+        status="pending_review",
         kind=kind, step=1)
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 # ── rules ──
@@ -57,9 +70,9 @@ async def test_a_rule_can_cancel_or_hold(state, registry):
         return None
 
     registry.add_send_rule("ext.warm", warm)
-    never, later, fine = (await _queued(state, "never@acme.com"),
-                          await _queued(state, "later@acme.com"),
-                          await _queued(state, "fine@acme.com"))
+    never, later, _fine = (await _queued(state, "never@acme.com"),
+                           await _queued(state, "later@acme.com"),
+                           await _queued(state, "fine@acme.com"))
     sender = make_sender(state, FakeProvider())
     await sender._drain_due()
     assert [m["to"] for m in sender.provider.sent] == ["fine@acme.com"]
@@ -76,7 +89,6 @@ async def test_rules_never_run_on_an_email_the_built_in_checks_stopped(state, re
 
     async def anything(check):
         asked.append(check.item["to_email"])
-        return None
 
     registry.add_send_rule("ext.any", anything)
     item = await _queued(state)

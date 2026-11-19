@@ -3,14 +3,13 @@
 import json
 import os
 import tempfile
-from pathlib import Path
 
 import pytest
 import pytest_asyncio
 
 from sellbird.brain import Brain
-from sellbird.state import StateManager
 from sellbird.integrations.quota import _parse_window, _token_from_json_blob
+from sellbird.state import StateManager
 
 
 @pytest_asyncio.fixture

@@ -5,8 +5,8 @@ import asyncio
 import json
 import sqlite3
 
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
 from sellbird.state import StateManager
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 def _sql(db, query, params=()):
@@ -46,6 +46,73 @@ def test_conversations_include_the_emails_they_answer_and_a_waiting_draft(client
     assert convo["thread"][0]["content"] == "What does it cost?"
 
 
+def test_conversation_shows_handoff_brief_without_losing_the_thread(client):
+    _seed(client.db_path)
+    asyncio.run(StateManager(str(client.db_path)).record_sales_handoff(
+        event_id="message-1", conversation_id="c1", message_id="message-1",
+        agent="operator_center",
+        summary={
+            "reason_code": "individual_pricing",
+            "request": "What does it cost?",
+            "already_explained": ["Pricing is individually determined."],
+            "customer_stated": {
+                "collaboration_models_mentioned": {
+                    "value": "prepaid credit",
+                    "evidence": ["We are considering prepaid credit."],
+                },
+                "credit_conditions_question": {
+                    "value": True,
+                    "evidence": ["What happens if I do not use it?"],
+                },
+            },
+            "credit_conditions_requested": ["What happens if I do not use it?"],
+            "history_available": True,
+        },
+    ))
+
+    [convo] = client.get("/api/conversations").json()
+
+    assert convo["handoff"]["reason_code"] == "individual_pricing"
+    assert convo["handoff"]["already_explained"] == [
+        "Pricing is individually determined."
+    ]
+    assert convo["handoff"]["customer_stated"]["collaboration_models_mentioned"] == {
+        "value": "prepaid credit",
+        "evidence": ["We are considering prepaid credit."],
+    }
+    assert convo["handoff"]["credit_conditions_requested"] == [
+        "What happens if I do not use it?"
+    ]
+    assert convo["thread"][0]["content"] == "What does it cost?"
+
+
+def test_old_unresolved_handoff_is_not_hidden_by_newer_closed_conversations(client):
+    _seed(client.db_path)
+    _sql(
+        client.db_path,
+        "INSERT INTO conversations (id, status, updated_at) VALUES "
+        "('old-handoff', 'needs_human', '2020-01-01')",
+    )
+    for index in range(100):
+        _sql(
+            client.db_path,
+            "INSERT INTO conversations (id, status, updated_at) VALUES (?, 'closed', '2026-10-20')",
+            (f"new-closed-{index}",),
+        )
+    asyncio.run(StateManager(str(client.db_path)).record_sales_handoff(
+        event_id="message-old", conversation_id="old-handoff",
+        message_id="message-old", agent="handler",
+        summary={"reason_code": "meeting_requested"},
+    ))
+
+    rows = client.get("/api/conversations").json()
+    old = next((item for item in rows if item["id"] == "old-handoff"), None)
+
+    assert old is not None
+    assert old["status"] == "needs_human"
+    assert old["handoff"]["reason_code"] == "meeting_requested"
+
+
 def test_a_conversation_without_emails_or_draft(client):
     asyncio.run(StateManager(str(client.db_path)).init_db())
     _sql(client.db_path, "INSERT INTO prospects (id, first_name, email, status) VALUES ('p9', 'Ana', 'a@x.test', 'replied')")
@@ -78,7 +145,10 @@ def test_an_escalated_conversation_shows_on_today_and_can_be_handed_back(client)
         assert conn.execute("SELECT status FROM conversations WHERE id='c1'").fetchone()[0] == "open"
         logged = conn.execute("SELECT details_json FROM actions WHERE action_type='conversation_status'").fetchone()
     conn.close()
-    assert json.loads(logged[0]) == {"conversation_id": "c1", "from": "needs_human", "to": "open"}
+    assert json.loads(logged[0]) == {
+        "conversation_id": "c1", "from": "needs_human", "to": "open",
+        "automation_state": "new",
+    }
     assert not any(i["key"] == "needs-human" for i in client.get("/api/today").json()["items"])
 
 
@@ -196,6 +266,7 @@ def _render_actions(convo):
     import shutil
     import subprocess
     from pathlib import Path
+
     import pytest
 
     node = shutil.which("node")
@@ -205,7 +276,7 @@ def _render_actions(convo):
     parts = []
     for pattern in (r"^function escHtml\(.*?^}\n", r"^function jsq\(.*?^}\n",
                     r"^function icon\(.*?^}\n", r"^function convoActions\(.*?^}\n"):
-        match = re.search(pattern, source, re.S | re.M)
+        match = re.search(pattern, source, re.DOTALL | re.MULTILINE)
         assert match, pattern
         parts.append(match.group(0))
     script = "\n".join(parts) + f"\nprocess.stdout.write(convoActions({json.dumps(convo)}));"
@@ -222,4 +293,4 @@ def test_an_escalation_from_someone_who_opted_out_cant_be_handed_back():
     # Anyone else's escalation can still go back to Sellbird.
     html = _render_actions({"id": "c2", "status": "needs_human", "prospect_status": "replied",
                             "prospect_id": "p2", "prospect_email": "b@x.test"})
-    assert "Hand back to Sellbird" in html and "Why opted out?" not in html
+    assert "Resume automation" in html and "Why opted out?" not in html

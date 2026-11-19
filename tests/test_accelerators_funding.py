@@ -35,6 +35,9 @@ async def state():
         yield sm
 
 
+
+
+
 def _programs(html, domain="acme.com"):
     return [(p, c) for p, c, _ in accelerators(html, domain=domain)]
 
@@ -352,7 +355,7 @@ def test_every_preset_checks_and_builds_whether_it_has_one_term_or_several():
 
 
 def _collector(state, home, pages=None, source_url=""):
-    c = ProfileCollector.__new__(ProfileCollector)
+    c = ProfileCollector(state)
     c.site_names, c.state = {}, state
     fetched = []
 
@@ -397,7 +400,7 @@ async def test_profiling_reads_the_search_hit_page_for_the_raise(state):
                                           source_url="https://acme.com/blog/series-a"))
     post = ('<meta property="article:published_time" content="2026-05-02T08:00:00Z">'
             "<h1>Acme raises $14M Series A</h1>" + _PAD)
-    c, fetched = _collector(state, "<h1>Acme</h1><p>Billing.</p>",
+    c, _fetched = _collector(state, "<h1>Acme</h1><p>Billing.</p>",
                             pages={"https://acme.com/blog/series-a": post})
     c.confirmed = await state.confirmed_signal_codes()
     [obs] = [o for o in await c.profile_company(cid, "acme.com") if o["signal_code"] == "FUNDING_ROUND"]
@@ -489,7 +492,8 @@ def _writer(state, brain):
     ("FUNDING_ROUND", 0, "", False, None),
     ("", None, "", False, None),
 ])
-async def test_the_writer_uses_the_playbook_for_these_startups(state, code, num, text, playbook, fact):
+async def test_the_writer_uses_the_playbook_for_these_startups(
+        state, code, num, text, playbook, fact, approved_product_knowledge):
     await seed_signal_catalog(state)
     prospect = await _prospect(state, code, num, text, 1)
     brain = RecordingBrain()
@@ -500,7 +504,7 @@ async def test_the_writer_uses_the_playbook_for_these_startups(state, code, num,
 
 
 @pytest.mark.asyncio
-async def test_an_old_raise_is_marked_old(state):
+async def test_an_old_raise_is_marked_old(state, approved_product_knowledge):
     """For a startup known some other way (here an accelerator): an old or
     undated raise is a fact, marked so it isn't written to as news."""
     await seed_signal_catalog(state)
@@ -524,12 +528,15 @@ async def test_the_reply_handler_uses_it_for_an_accelerator_startup(state):
     handler = Handler(brain=brain, state=state, config=Cfg(), env=Env())
     convo = Conversation(id="c", prospect_id=prospect.id,
                          thread=[Message(sender="prospect", content="What does it cost?")])
-    await handler._generate_response("question", "What does it cost?", prospect, convo)
-    assert "SELLING TO STARTUP FOUNDERS" in brain.prompts[0]
+    response = await handler._generate_response(
+        "question", "What does it cost?", prospect, convo)
+    assert response == ""
+    assert brain.prompts == []
 
 
 @pytest.mark.asyncio
-async def test_a_mixed_sequence_batch_gets_no_founder_framing(state):
+async def test_a_mixed_sequence_batch_gets_no_founder_framing(
+        state, approved_product_knowledge):
     await seed_signal_catalog(state)
     funded = await _prospect(state, "FUNDING_ROUND", 1, f"Seed · {RECENT}", 1)
     plain = await _prospect(state, "", None, "", 2)
@@ -648,7 +655,8 @@ def test_the_junk_list_has_neo_and_the_search_skips_pioneer():
     ("Series A · $12M · 2013-02", False),       # old: a fact, not a reason for founder framing
     ("$100M", False),                          # undated
 ])
-async def test_only_a_recent_raise_brings_the_playbook(state, text, playbook):
+async def test_only_a_recent_raise_brings_the_playbook(
+        state, text, playbook, approved_product_knowledge):
     await seed_signal_catalog(state)
     prospect = await _prospect(state, "FUNDING_ROUND", 1, text, 1)
     brain = RecordingBrain()

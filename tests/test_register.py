@@ -55,7 +55,7 @@ def test_do_not_contact_says_only_what_it_knows():
 
 @pytest.mark.asyncio
 async def test_register_reads_the_live_do_not_contact_list(monkeypatch):
-    import sellbird.register as register
+    from sellbird import register
     monkeypatch.setattr(register, "live_do_not_contact", lambda config: ["acme.example"])
     from sellbird.config import ComplianceConfig
     config = SimpleNamespace(

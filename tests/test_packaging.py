@@ -141,6 +141,7 @@ def test_installed_wheel_runs_codex_without_the_checkout(tmp_path):
     # An installed package uses the per-user home folder; keep it in tmp_path.
     env = {**os.environ, "SELLBIRD_HOME": str(work / "home")}
     out = subprocess.run([sys.executable, "-I", str(script), str(site), str(FAKE), str(work)],
-                         cwd=work, capture_output=True, text=True, timeout=300, env=env)
+                         cwd=work, capture_output=True, text=True, timeout=300, env=env,
+                         check=False)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "WHEEL-OK" in out.stdout

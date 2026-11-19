@@ -4,21 +4,28 @@ import logging
 import os
 import re
 import unicodedata
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date as _date, time as _time
+from datetime import date as _date
+from datetime import time as _time
 from pathlib import Path
-from typing import Iterator
+from typing import Literal
 
 import yaml
-
-from sellbird.textio import read_user_text
 from dotenv import load_dotenv
 from pydantic import (
-    BaseModel, PrivateAttr, TypeAdapter, ValidationError, field_validator, model_validator,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
 )
 
 from sellbird.paths import PROJECT_ROOT
+from sellbird.textio import read_user_text
 
 logger = logging.getLogger("sellbird.config")
 
@@ -84,6 +91,26 @@ class ICPConfig(BaseModel):
     # Each variant runs in every city alongside the industry itself, so the
     # estimate grows with it. Empty → each industry is its own one search.
     keyword_variants: dict[str, list[str]] = {}
+    local_business: bool = False
+    country_code: str = ""
+    language_code: str = ""
+
+    @field_validator("country_code")
+    @classmethod
+    def _country_code(cls, value: str) -> str:
+        import phonenumbers
+        value = value.strip().upper()
+        if value and value not in phonenumbers.SUPPORTED_REGIONS:
+            raise ValueError("country_code must be a supported two-letter country code")
+        return value
+
+    @field_validator("language_code")
+    @classmethod
+    def _language_code(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value and not re.fullmatch(r"[a-z]{2}", value):
+            raise ValueError("language_code must be a two-letter language code")
+        return value
 
 
 class WarmupConfig(BaseModel):
@@ -261,6 +288,8 @@ class EmailChannelConfig(BaseModel):
     # SMTP+IMAP mailbox: AgentMail, Fastmail, ...)
     provider: str = "instantly"
     max_daily_sends: int = 50
+    max_hourly_sends: int = Field(default=5, ge=1, le=60)
+    min_send_interval_minutes: int = Field(default=30, ge=0, le=1440)
     # Each extra sending inbox's daily cold-email cap (sellbird inboxes),
     # under the warmup ramp from the day that inbox started warming. The
     # main mailbox keeps max_daily_sends and warmup.start_date, and
@@ -279,6 +308,9 @@ class EmailChannelConfig(BaseModel):
     # outbox, so it holds campaigns and escalates replies while this is true.
     # Set false explicitly for full autopilot once you trust the output.
     require_approval: bool = True
+    # Explicit UI mode. None keeps older configs compatible with
+    # require_approval; saved UI changes write both fields.
+    sending_mode: Literal["manual", "approval_queue", "automatic"] | None = None
     # Your own domains besides the sending address's and the booking link's
     # (e.g. your main site when you send from a secondary domain). On
     # autopilot, an email linking anywhere else waits in the Outbox.
@@ -302,6 +334,18 @@ class EmailChannelConfig(BaseModel):
     send_window: SendWindowConfig | None = None
     # A logo under every email (see SignatureConfig). Native providers only.
     signature: SignatureConfig = SignatureConfig()
+
+    @model_validator(mode="after")
+    def _apply_sending_mode(self):
+        if self.sending_mode is not None:
+            self.require_approval = self.sending_mode != "automatic"
+        return self
+
+    @property
+    def effective_sending_mode(self) -> str:
+        if self.sending_mode is not None:
+            return self.sending_mode
+        return "approval_queue" if self.require_approval else "automatic"
 
     @field_validator("warmup", mode="before")
     @classmethod
@@ -331,6 +375,14 @@ class EmailChannelConfig(BaseModel):
         """Today's cap on cold (sequence) email: max_daily_sends, throttled
         by the warmup ramp. Replies count only toward max_daily_sends."""
         return self.warmup.daily_cap(self.max_daily_sends, today)
+
+
+def sending_mode_of(email_config) -> str:
+    """Resolve the explicit mode, falling back to legacy approval settings."""
+    mode = getattr(email_config, "effective_sending_mode", None)
+    if mode in ("manual", "approval_queue", "automatic"):
+        return mode
+    return "approval_queue" if getattr(email_config, "require_approval", True) else "automatic"
 
 
 def cold_daily_cap(email_config, today: _date | None = None) -> int:
@@ -395,7 +447,7 @@ def normalize_prospect_country(v) -> str:
     an unquoted NO (Norway) or ON, so a typo is never silently ignored.
     """
     if isinstance(v, bool):
-        raise ValueError(
+        raise TypeError(
             f"prospect_country was read as {v}. YAML turns an unquoted NO or "
             'ON into true/false, so quote the code, e.g. prospect_country: "NO".'
         )
@@ -538,7 +590,38 @@ def _fold_accents(text: str) -> str:
 _HEBREW_CLICK_RE = re.compile(r"(?<!\w)ו?(?:לחצו|לחצי|לחץ\s+(?:כאן|על)|הקליקו|הקליקי|הקלק)(?!\w)")
 
 
+class ReviewedSendingConfig(BaseModel):
+    enabled: bool = False
+    initial_daily_limits: tuple[int, ...] = (5, 10, 15, 20, 25, 30)
+    followup_daily_limit: int = Field(default=30, ge=0, le=30)
+    reply_daily_limit: int | None = Field(default=None, ge=0)
+
+    @field_validator("initial_daily_limits")
+    @classmethod
+    def _bounded_limits(cls, values):
+        if (not values or len(values) > 30 or values[0] != 5
+                or any(v <= 0 or v > 30 for v in values)
+                or list(values) != sorted(set(values))):
+            raise ValueError("Reviewed ramp must start at 5, strictly increase and stay <=30")
+        return values
+
+
+class CzechOutreachConfig(BaseModel):
+    enabled: bool = False
+    auto_discover: bool = False
+    legal_name: str = ""
+    registration_id: str = ""
+    privacy_url: str = ""
+    value_proposition: str = ""
+    identification_reviewed: bool = False
+    verifier: Literal["", "reoon", "zerobounce", "hunter"] = ""
+    processor_reviewed: bool = False
+    processor_evidence_ref: str = ""
+    reviewed_sending: ReviewedSendingConfig = ReviewedSendingConfig()
+
+
 class ComplianceConfig(BaseModel):
+    czech_outreach: CzechOutreachConfig = CzechOutreachConfig()
     precleared: PreclearedConfig = PreclearedConfig()
     # Added under every cold (sequence) email at send time; never to replies.
     # CAN-SPAM requires a postal address you receive mail at (a street
@@ -576,13 +659,13 @@ class ComplianceConfig(BaseModel):
         if isinstance(v, str):
             v = [v]
         if not isinstance(v, (list, tuple)):
-            raise ValueError("must be a list of email addresses and domains")
+            raise TypeError("must be a list of email addresses and domains")
         seen: list[str] = []
         for item in v:
             if item is None:
                 continue
             if not isinstance(item, str):
-                raise ValueError(f"{item!r} is not an email address or a domain")
+                raise TypeError(f"{item!r} is not an email address or a domain")
             for cleaned in do_not_contact_entries(item):
                 if cleaned not in seen:
                     seen.append(cleaned)
@@ -604,7 +687,8 @@ class ComplianceConfig(BaseModel):
             )
         if not (_SAYS_IT_STOPS_RE.search(v) or _SAYS_IT_STOPS_HE_RE.search(v)
                 or _SAYS_IT_STOPS_ES_RE.search(v) or _SAYS_IT_STOPS_IT_RE.search(v)
-                or _SAYS_IT_STOPS_FR_RE.search(folded)):
+                or _SAYS_IT_STOPS_FR_RE.search(folded)
+                or re.search(r"\b(?:odhlas|odmit|neprejete|neposil|nekontakt)", folded)):
             raise ValueError(
                 "opt_out_line doesn't tell people they can stop these emails. Say so in "
                 "any words (\"Not interested? Just let me know and I won't email you "
@@ -622,7 +706,14 @@ def compliance_of(config) -> ComplianceConfig:
 def compliance_footer_lines(config) -> list[str]:
     """The lines added under every cold email: address, then opt-out line."""
     compliance = compliance_of(config)
-    return [line for line in (compliance.postal_address.strip(),
+    extra = []
+    if compliance.czech_outreach.enabled:
+        strict = compliance.czech_outreach
+        extra = [strict.legal_name.strip(), f"IČO: {strict.registration_id.strip()}",
+                 strict.privacy_url.strip()]
+        if strict.reviewed_sending.enabled:
+            extra.insert(0, "Obchodní sdělení")
+    return [line for line in (*extra, compliance.postal_address.strip(),
                               compliance.opt_out_line.strip()) if line]
 
 
@@ -641,6 +732,11 @@ def compliance_notice(config) -> str:
         missing.append("a way to opt out (compliance.opt_out_line)")
     if not missing:
         return ""
+    if compliance.czech_outreach.enabled:
+        return (
+            "Czech outreach is blocked until " + " and ".join(missing) +
+            " are provided and sender identification is reviewed."
+        )
     return (
         "Cold emails are going out without " + " or ".join(missing) + ". US law "
         "(CAN-SPAM) requires both in every cold email. Set them in sellbird.yaml "
@@ -714,7 +810,13 @@ class BrainConfig(BaseModel):
     """
 
     provider: str = "claude"
-    model: str = ""  # empty = the provider's own default
+    model: str = ""  # legacy alias; empty = the provider's own default
+    model_id: str = ""  # explicit immutable model ID for paid production calls
+    model_label: str = ""  # optional human-readable label
+    pricing_verified: bool = False  # whether pricing has been verified against official sources
+    pricing_source: str = ""  # URL or source of pricing
+    pricing_effective: str = ""  # effective date of pricing
+    config_version: int = 1  # configuration version for migration tracking
     reasoning_effort: str = ""  # codex only; empty = model default
 
     @field_validator("provider", mode="before")
@@ -734,6 +836,31 @@ class BrainConfig(BaseModel):
         v = str(v or "").strip()
         if v and not _MODEL_NAME_RE.match(v):
             raise ValueError(f"'{v}' is not a valid model name.")
+        return v
+
+    @field_validator("model_id", mode="before")
+    @classmethod
+    def _valid_model_id(cls, v) -> str:
+        v = str(v or "").strip()
+        if v and not _MODEL_NAME_RE.match(v):
+            raise ValueError(f"'{v}' is not a valid model ID.")
+        return v
+
+    @field_validator("model_label", mode="before")
+    @classmethod
+    def _valid_model_label(cls, v) -> str:
+        v = str(v or "").strip()
+        return v
+
+    @field_validator("config_version", mode="before")
+    @classmethod
+    def _valid_config_version(cls, v) -> int:
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            raise ValueError("config_version must be a positive integer")
+        if v < 1:
+            raise ValueError("config_version must be a positive integer")
         return v
 
     @field_validator("reasoning_effort", mode="before")
@@ -784,6 +911,19 @@ class WriterConfig(BaseModel):
         return v.strip() if isinstance(v, str) else v
 
 
+class EvidenceConfig(BaseModel):
+    """Overrides for how long company evidence remains current."""
+
+    freshness_days: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("freshness_days")
+    @classmethod
+    def _positive_freshness_windows(cls, value: dict[str, int]) -> dict[str, int]:
+        if any(not key.strip() or int(days) < 1 for key, days in value.items()):
+            raise ValueError("evidence.freshness_days values must be positive integers")
+        return {key.strip().lower(): int(days) for key, days in value.items()}
+
+
 # Long enough for a full house style with examples; anything bigger is
 # probably the wrong file and would crowd out the facts in every prompt.
 MAX_EMAIL_RULES_CHARS = 20_000
@@ -830,6 +970,42 @@ class HandoffConfig(BaseModel):
     arguments: dict = {}
 
 
+class DailyWorkflowConfig(BaseModel):
+    enabled: bool = False
+    mode: Literal["research", "draft", "outreach"] = "draft"
+    start_time: str = "09:00"
+    start_date: _date | None = None
+    timezone: Literal["Europe/Prague"] = "Europe/Prague"
+    max_spend: float = Field(default=0.10, gt=0, le=0.10)
+    profile_limit: int = Field(default=20, ge=1, le=20)
+    draft_target: int = Field(default=10, ge=1, le=10)
+    research_interval_minutes: int = Field(default=240, ge=60, le=1440)
+    weekdays: tuple[Literal[0, 1, 2, 3, 4, 5, 6], ...] = (0, 1, 2, 3, 4, 5, 6)
+    allowed_sources: tuple[Literal["osm", "serper"], ...] = ("osm", "serper")
+
+    @field_validator("weekdays")
+    @classmethod
+    def _daily_weekdays(cls, value):
+        if not value or len(set(value)) != len(value):
+            raise ValueError("Daily weekdays must be nonempty and unique (Monday=0)")
+        return value
+
+    @field_validator("allowed_sources")
+    @classmethod
+    def _daily_sources(cls, value):
+        if not value or len(set(value)) != len(value):
+            raise ValueError("Daily discovery sources must be nonempty and unique")
+        return value
+
+    @field_validator("start_time")
+    @classmethod
+    def _daily_time(cls, value: str) -> str:
+        if not re.fullmatch(r"\d{2}:\d{2}", value):
+            raise ValueError("Daily start_time must use HH:MM")
+        _time.fromisoformat(value)
+        return value
+
+
 class SellbirdConfig(BaseModel):
     persona: PersonaConfig
     product: ProductConfig
@@ -839,10 +1015,13 @@ class SellbirdConfig(BaseModel):
     brain: BrainConfig = BrainConfig()
     compliance: ComplianceConfig = ComplianceConfig()
     writer: WriterConfig = WriterConfig()
+    evidence: EvidenceConfig = EvidenceConfig()
     handoff: HandoffConfig = HandoffConfig()
+    daily_workflow: DailyWorkflowConfig = DailyWorkflowConfig()
     # The file it was loaded from, so a running Sellbird can re-read the
     # sending mode from that same file (refresh_sending_mode).
     _source_path: str | None = PrivateAttr(default=None)
+    _czech_policy_required: bool = PrivateAttr(default=False)
 
 
 class EnvConfig(BaseModel):
@@ -990,8 +1169,10 @@ def load_brain_config(config_path: str | None = None) -> BrainConfig:
 
 
 def load_env() -> EnvConfig:
-    """Load environment variables from .env file."""
-    load_dotenv()
+    """Load the selected workspace's .env without overriding shell values."""
+    from sellbird.workspace_home import current_home
+
+    load_dotenv(dotenv_path=current_home().env_file, override=False)
     env = EnvConfig(
         instantly_api_key=os.getenv("INSTANTLY_API_KEY", "").strip(),
         dataforseo_login=os.getenv("DATAFORSEO_LOGIN", "").strip(),
@@ -1031,6 +1212,28 @@ def load_env() -> EnvConfig:
 _APPROVAL_LINE_RE = re.compile(
     r"^(?P<lead>[ \t]*require_approval[ \t]*:[ \t]*)(?P<val>[^\s#]+)", re.MULTILINE)
 _EMAIL_KEY_RE = re.compile(r"^(?P<ind>[ \t]+)email[ \t]*:[ \t]*(?:#.*)?$", re.MULTILINE)
+
+
+def _with_email_line(raw: str, key: str, value: str) -> list[str]:
+    line_re = re.compile(
+        rf"^(?P<lead>[ \t]*{re.escape(key)}[ \t]*:[ \t]*)(?P<val>[^\s#]+)",
+        re.MULTILINE,
+    )
+    out = [raw[:m.start("val")] + value + raw[m.end("val"):]
+           for m in line_re.finditer(raw)]
+    if out:
+        return out
+    for match in _EMAIL_KEY_RE.finditer(raw):
+        child = match.group("ind") + "  "
+        for line in raw[match.end():].split("\n")[1:]:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = line[:len(line) - len(line.lstrip(" \t"))]
+            if len(indent) > len(match.group("ind")):
+                child = indent
+            break
+        out.append(raw[:match.end()] + f"\n{child}{key}: {value}" + raw[match.end():])
+    return out
 
 
 def _email_section(data):
@@ -1081,8 +1284,19 @@ def set_require_approval(value: bool, path=None) -> Path:
                           f"channels.email.require_approval there by hand.")
     expected = copy.deepcopy(data)
     _email_section(expected)["require_approval"] = bool(value)
+    if "sending_mode" in _email_section(expected):
+        _email_section(expected)["sending_mode"] = (
+            "approval_queue" if value else "automatic")
     word = "true" if value else "false"
-    for new in _with_approval_line(raw, word):
+    candidates = _with_approval_line(raw, word)
+    if "sending_mode" in _email_section(expected):
+        candidates = [
+            updated
+            for candidate in candidates
+            for updated in _with_email_line(
+                candidate, "sending_mode", _email_section(expected)["sending_mode"])
+        ]
+    for new in candidates:
         try:
             if yaml.safe_load(new) != expected:
                 continue
@@ -1104,7 +1318,58 @@ def set_require_approval(value: bool, path=None) -> Path:
                       f"Set channels.email.require_approval: {word} there by hand.")
 
 
-_mode_cache: dict[str, tuple[tuple, object]] = {}
+def set_sending_mode(mode: str, path=None) -> Path:
+    """Atomically set the explicit UI mode and its legacy approval switch."""
+    import copy
+    import shutil
+
+    if mode not in ("manual", "approval_queue", "automatic"):
+        raise ConfigError("Sending mode must be manual, approval_queue or automatic.")
+    path = Path(path or _find_config_file())
+    target = path.resolve()
+    data_bytes = target.read_bytes()
+    bom = data_bytes.startswith(b"\xef\xbb\xbf")
+    try:
+        raw = data_bytes.decode("utf-8-sig").replace("\r\n", "\n")
+        data = yaml.safe_load(raw)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"{path.name} cannot be safely updated: {exc}")
+    email = _email_section(data)
+    if email is None:
+        raise ConfigError(f"{path.name} has no channels.email section.")
+    expected = copy.deepcopy(data)
+    expected_email = _email_section(expected)
+    expected_email["sending_mode"] = mode
+    expected_email["require_approval"] = mode != "automatic"
+    candidates = _with_email_line(raw, "sending_mode", mode)
+    candidates = [
+        updated
+        for candidate in candidates
+        for updated in _with_email_line(
+            candidate, "require_approval", "true" if mode != "automatic" else "false")
+    ]
+    for new in candidates:
+        try:
+            if yaml.safe_load(new) != expected:
+                continue
+            SellbirdConfig(**expected)
+            if b"\r\n" in data_bytes:
+                new = new.replace("\n", "\r\n")
+            tmp = target.with_name(target.name + ".tmp")
+            try:
+                tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + new.encode("utf-8"))
+                shutil.copymode(target, tmp)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+            _mode_cache.pop(str(target), None)
+            return path
+        except yaml.YAMLError:
+            continue
+    raise ConfigError(f"Couldn't change sending mode in {path.name} safely.")
+
+
+_mode_cache: dict[str, tuple[tuple, str | None]] = {}
 
 
 def refresh_sending_mode(config, path=None) -> bool:
@@ -1124,21 +1389,31 @@ def refresh_sending_mode(config, path=None) -> bool:
         stamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
         cached = _mode_cache.get(str(target))
         if cached and cached[0] == stamp:
-            value = cached[1]
+            mode = cached[1]
         else:
             email = _email_section(yaml.safe_load(read_user_text(target)))
-            value = email.get("require_approval", True) if email is not None else None
-            try:
-                # Read the way load_config reads it: "true", 'no', on...
-                value = TypeAdapter(bool).validate_python(value)
-            except ValidationError:
-                value = None
-            _mode_cache[str(target)] = (stamp, value)
-    except Exception:
+            if email is None:
+                mode = None
+            elif email.get("sending_mode") in ("manual", "approval_queue", "automatic"):
+                mode = email["sending_mode"]
+            else:
+                value = email.get("require_approval", True)
+                try:
+                    value = TypeAdapter(bool).validate_python(value)
+                except ValidationError:
+                    value = None
+                mode = ("approval_queue" if value else "automatic") if isinstance(value, bool) else None
+            _mode_cache[str(target)] = (stamp, mode)
+    except (ValueError, TypeError, OSError):
         return False
-    if not isinstance(value, bool) or value == config.channels.email.require_approval:
+    if mode not in ("manual", "approval_queue", "automatic"):
         return False
-    config.channels.email.require_approval = value
+    changed = (mode != config.channels.email.effective_sending_mode
+               or config.channels.email.require_approval != (mode != "automatic"))
+    if not changed:
+        return False
+    config.channels.email.sending_mode = mode
+    config.channels.email.require_approval = mode != "automatic"
     return True
 
 
@@ -1169,7 +1444,7 @@ def live_do_not_contact(config) -> list[str]:
             value = None
             try:
                 value = do_not_contact_from_file(target)
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.warning(f"compliance.do_not_contact in {target.name} couldn't be read "
                                f"({e}); still using the last good list.")
             _dnc_cache[str(target)] = (stamp, value)

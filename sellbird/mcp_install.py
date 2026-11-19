@@ -29,10 +29,11 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Literal, Mapping
+from typing import Literal
 
 from sellbird.paths import HOME_ENV, PROJECT_ROOT
 from sellbird.workspace_home import NotOnHosted, require_self_hosted
@@ -476,7 +477,7 @@ def _apply_file(change: PlannedChange, now: datetime) -> None:
         rest_before, _ = parts(original)
         wanted = None if change.action == "remove" else server_entry()
         ok = rest_after == rest_before and ours_after == wanted
-    except Exception:
+    except (ValueError, TypeError, OSError):
         ok = False
     if not ok:
         if existed:

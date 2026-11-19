@@ -302,14 +302,14 @@ async def test_siteground_challenge_is_reported_as_challenged_without_retrying(m
 async def test_profile_collector_reports_a_challenge_without_trying_every_variant():
     calls = []
 
-    class Client:
-        async def get(self, url):
-            calls.append(url)
-            return SimpleNamespace(status_code=202, text=SG_CHALLENGE, headers={"content-type": "text/html"})
-
+    import httpx
+    def respond(request):
+        calls.append(str(request.url))
+        return httpx.Response(202, text=SG_CHALLENGE, headers={"content-type": "text/html"})
     collector = ProfileCollector(state=None)
-    collector._client = Client()
-    assert await collector._resolve_site("challengedlaw.test") == ("", "")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        collector._client = client
+        assert await collector._resolve_site("challengedlaw.test") == ("", "")
     assert calls == ["https://challengedlaw.test"]
     assert "challengedlaw.test" in collector.challenged
 

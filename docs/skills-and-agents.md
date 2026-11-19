@@ -2,7 +2,11 @@
 
 ## The skills library
 
-Sellbird's sales knowledge lives in `skills/` as **plain Markdown you can edit**. There is no fine-tuning, no vector store, no retrieval step. Before an agent runs, the skills it needs are concatenated straight into its prompt. Change a file, and the next heartbeat behaves differently — no restart, no code change.
+R Flow's guidance lives in `skills/` as **plain Markdown you can edit**.
+There is no fine-tuning or vector store. Agent-specific guidance may be
+concatenated into a prompt, but unreviewed factual product skills are
+fail-closed and are not injected. A file change applies to the next requested
+task only when that skill is enabled.
 
 This is the main way you shape Sellbird. If its emails are too pushy, edit `email_frameworks.md`. If it mishandles a specific objection, edit `objection_handling.md` and add the response you'd actually give.
 
@@ -52,15 +56,20 @@ Defined in `sellbird/brain.py` — edit the map to change it.
 | `lead_qualification` | ● | | | | |
 | `account_navigation` | ● | | | | |
 | `signal_playbook` | ● | ● | | | |
-| `email_frameworks` | | ● | | ● | |
-| `sales_methodology` | | ● | ● | | |
-| `offer_strategy` | | ● | ● | | |
-| `objection_handling` | | | ● | | |
+| `email_frameworks` | | | | ● | |
+| `sales_methodology` | | | | | |
+| `offer_strategy` | | | | | |
+| `objection_handling` | | | | | |
 | `linkedin_outreach` | | | | | ● |
-| `product_knowledge` | ● | ● | ● | ● | ● |
-| `competitive_intel` | | ● | ● | | |
+| `product_knowledge` | blocked | blocked | blocked | blocked | blocked |
+| `competitive_intel` | blocked | blocked | blocked | blocked | blocked |
 
-Adding a skill: write the file, add its name to `skill_map` in `sellbird/brain.py`. That's the whole process.
+These two factual skill files are withheld by `Brain.load_skill()` and cannot
+be made available by adding a name to the skill map. Customer reply generation
+uses only relevant, current approved database knowledge and customer-relevant
+excerpts from the exact user-approved revision of `docs/SOURCE_OF_TRUTH.md`.
+That document takes precedence in case of conflict. If no approved source fully
+supports an answer, the agent returns no customer draft for human follow-up.
 
 ---
 

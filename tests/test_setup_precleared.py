@@ -6,15 +6,15 @@ request is replaced in every test."""
 
 import os
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
-import sellbird.setup as setup
+from sellbird import setup
 from sellbird.config import load_config
 from sellbird.integrations.precleared import NewKey, PreclearedClient
-from sellbird.paths import PROJECT_ROOT
 
 FAKE_KEY = "pc_live_example_not_a_real_key"
 
@@ -45,7 +45,7 @@ def free_key(monkeypatch, *results):
 def files(tmp_path, monkeypatch):
     """A copy of the shipped sellbird.yaml and an empty .env, in a temp folder."""
     config = tmp_path / "sellbird.yaml"
-    shutil.copy(PROJECT_ROOT / "sellbird.yaml", config)
+    shutil.copy(Path(__file__).parent / "fixtures" / "sellbird.yaml", config)
     env = tmp_path / ".env"
     monkeypatch.setattr(setup, "CONFIG_FILE", config)
     monkeypatch.setattr(setup, "ENV_FILE", env)
@@ -306,7 +306,12 @@ def test_a_new_config_file_gets_the_check(tmp_path, monkeypatch):
     wizard._setup_compliance()
     finish(wizard)
 
-    assert saved(config) == {"enabled": True, "sender_country": "GB", "prospect_country": ""}
+    assert saved(config) == {
+        "enabled": True,
+        "sender_country": "GB",
+        "address_source": "unknown",
+        "prospect_country": "",
+    }
 
 
 @pytest.mark.asyncio

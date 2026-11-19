@@ -1,9 +1,9 @@
 """Tests for data models."""
 
-from sellbird.models.prospect import Prospect
 from sellbird.models.campaign import Campaign, EmailStep
 from sellbird.models.company import Company
 from sellbird.models.conversation import Conversation, Message
+from sellbird.models.prospect import Prospect
 
 
 def test_prospect_is_valid():

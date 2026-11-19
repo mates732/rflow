@@ -1,45 +1,68 @@
-# Running Sellbird with Docker (Linux)
+# Running R Flow with Docker (Linux)
 
-Docker Compose runs the dashboard; start and stop the heartbeat from its
-Actions card. Host networking preserves the dashboard's loopback-only bind at
-`127.0.0.1:5555`. This Compose setup supports native Linux; use the pip install
-above on macOS or Windows. On a remote Linux host, reach the dashboard through
-an SSH tunnel rather than exposing its port to the network.
+Docker Compose runs the local R Flow dashboard only. It does not start a
+Sellbird heartbeat, scheduled acquisition, analysis, follow-ups, or automatic
+email sending. On macOS and Windows, use the local Python installation or the
+[macOS desktop app](macos-app.md). On a remote Linux host, reach the dashboard
+through an SSH tunnel instead of exposing it to the network.
 
 ```bash
 git clone https://github.com/ethanplusai/sellbird.git
 cd sellbird
 
-# Create the credentials file only if you do not already have one.
+# Create credentials only if you do not already have a file.
 test -e .env || cp .env.example .env
 
-# Run as your Linux user, never root. Set these again when rebuilding.
 export SELLBIRD_UID=$(id -u) SELLBIRD_GID=$(id -g)
-
-# Sign in to Claude on the host first; ~/.claude must already exist.
-# The image ships Claude only; Codex is not included.
+# Sign in to Claude on the host first if you intend to use Claude features.
 docker compose build
 docker compose run --rm sellbird setup
-
 docker compose up -d
 docker compose logs sellbird
-# Open the private unlock link printed in the logs.
 ```
 
-Compose mounts the checkout directory at `/app`. Setup credentials, both YAML
-config files, training output, knowledge files, and `data/` remain in that
-checkout when containers are recreated. Directory mounting also permits atomic
-configuration saves; do not replace it with individual config-file mounts.
-Sellbird loads `.env` directly. Restart the container after editing credentials.
-The checkout and Claude auth directory must be writable by the selected user.
+Open the private dashboard link printed in the logs. The dashboard binds to
+loopback on port 5555. If you change the Compose command's port, update the
+Dockerfile health-check port as well.
 
-To train later, use `docker compose run --rm sellbird train <product-url>`;
-`sellbird.local.yaml` is saved directly to the checkout. Back up this file, `.env`,
-`skills/`, and `data/` before moving installations. The running code also comes
-from the checkout: restart after updating it, and rebuild when dependencies or
-the Dockerfile change. The build context excludes local data and credentials.
+## Data and lifecycle
 
-The dashboard listens on 5555. If you change the port in the Compose `command`,
-change the Dockerfile health-check port too and rebuild. Stop the service with
-`docker compose down`; its files remain in the checkout. Use a host install if
-you need the Codex provider.
+Compose mounts the checkout at `/app`. Configuration, `.env`, training
+output, knowledge files, and `data/` stay in that checkout when containers are
+recreated. The running code also comes from the checkout: restart after code
+updates and rebuild after dependency or Dockerfile changes. The build context
+excludes local data and credentials. Restarting the dashboard does not reset
+operator permissions, Pause All, the sending kill switch, Inbox history, or
+Outbox state.
+
+Stop the dashboard with `docker compose down`; files remain in the checkout.
+R Flow acquisition, Inbox synchronization, analysis, and reply preparation are
+started explicitly from the dashboard or by individual CLI operations.
+`sellbird run` is a retired no-op compatibility command and must not be used
+as a service.
+
+The old `sellbird-daily.service` heartbeat deployment is retired and is not a
+supported R Flow process. Do not install or enable it. A dashboard service
+should start only `sellbird dashboard`; do not add acquisition or sending to a
+container entrypoint, health check, or restart hook.
+
+## Backups
+
+Use the SQLite online backup command while the dashboard is open. It preserves
+the current database and refuses to overwrite an existing destination:
+
+```bash
+sellbird backup --to /path/to/backups/sellbird-YYYY-MM-DD.db
+```
+
+Use a new dated filename for every backup and keep an additional copy
+off-host. Before restoring, stop the dashboard, preserve the current database,
+restore a verified backup, and run `PRAGMA integrity_check`. Do not run two
+installations against independent writable copies of the same workspace.
+
+The local Compose setup above is not a production PostgreSQL deployment. See
+the [PostgreSQL production preparation](postgres-production.md) for the
+database boundary and current migration blockers. A separate Caddy/HTTPS
+DigitalOcean deployment specification is in
+[R FLOW dedicated-host deployment](rflow-droplet-deployment.md); the local
+Compose commands above do not configure or start that deployment.

@@ -3,9 +3,10 @@
 
 import asyncio
 import sqlite3
+from datetime import UTC
 
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
 from sellbird.state import StateManager
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 def _sql(db, query, params=()):
@@ -48,6 +49,7 @@ def test_discover_tab_knows_how_many_sites_are_unread(client):
 
 def test_a_paused_brain_is_on_today_not_hidden(client, monkeypatch):
     import json as _json
+
     import sellbird.dashboard as dash
     asyncio.run(StateManager(str(client.db_path)).init_db())
     monkeypatch.setattr(dash, "_active_provider", lambda: "codex")
@@ -60,9 +62,9 @@ def test_a_paused_brain_is_on_today_not_hidden(client, monkeypatch):
 
 
 def test_a_run_that_went_quiet_is_not_shown_as_running(client):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
     asyncio.run(StateManager(str(client.db_path)).init_db())
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     _sql(client.db_path, "INSERT INTO runs (id, stage, status, started_at) VALUES ('old', 'profile', 'running', ?)",
          ((now - timedelta(hours=2)).isoformat(),))
     _sql(client.db_path, "INSERT INTO runs (id, stage, status, started_at) VALUES ('new', 'profile', 'running', ?)",

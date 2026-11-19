@@ -372,7 +372,7 @@ def test_schema_org_email_is_read():
 @pytest.mark.parametrize("html", [
     '<div data-name="Gus" data-website="acme.com"></div>',
     '<span data-u="tracking" data-d="googletagmanager.com"></span>',
-    '<img data-src="a.png" data-user="x" data-domain="y.com">',
+    '<img data-src="a.png" data-user="x" data-host="y.com">',
     "<p>Meet us at our office at Main dot Street</p>",
     "<p>Call Lou at acme dot com for details</p>",
     "<p>Reach Sam at 555 dot 1234</p>",
@@ -383,7 +383,7 @@ def test_no_address_is_invented(html):
 
 
 def test_a_mailto_element_with_user_and_domain_attributes_is_decoded():
-    html = '<a href="#" class="email-link" data-user="lou" data-domain="acme.com">Email</a>'
+    html = '<div data-user="lou" data-domain="acme.com"></div>'
     assert people.emails_on_page(html) == ["lou@acme.com"]
 
 

@@ -5,7 +5,8 @@ patching it. It can add:
 
 - **dashboard routes**: served behind the dashboard's sign-in, after every
   built-in route, so an extension can add paths but never replace one;
-- **tick steps**: async functions run once at the end of each heartbeat cycle;
+- **tick steps**: legacy hooks run at the end of a heartbeat cycle. R Flow has
+  no heartbeat runtime, so the dashboard does not execute tick steps;
 - **commands**: `sellbird <name>` subcommands. A name the built-in CLI
   already uses is refused;
 - **send rules**: asked before each email, after Sellbird's own checks. A
@@ -73,8 +74,10 @@ def install(registry):
   order.
 - **A failing `install` stops Sellbird with the extension's name.** It never
   runs with half an extension installed.
-- **Tick steps are isolated.** A step that raises, or runs past two minutes,
-  is logged and skipped. It never stops the heartbeat or the other steps.
+- **Legacy tick steps are isolated.** In older Sellbird runtimes, a step that
+  raises or runs past two minutes is logged and skipped. R Flow does not invoke
+  this hook; use an explicit dashboard route or CLI command for operator-started
+  extension work.
 - **Names are short lowercase words:** letters, digits, `.`, `_` or `-`.
   Prefix tick steps with your extension's name (`myext.sync`).
 - **Extensions are trusted code.** They run in Sellbird's process with

@@ -7,7 +7,7 @@ the "Mark as sent" toggle (never erases a reply, refuses unknown prospects).
 import asyncio
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,12 +24,12 @@ def env(tmp_path, monkeypatch):
     db = tmp_path / "data" / "sellbird.db"
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(dash, "DB_PATH", db)
-    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "sellbird.pid")
-    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "sellbird.log")
     dash.token_store.configure(tmp_path / "data" / "dashboard-token")
     # No mailbox connected: the user sends by hand. Tests that need Sellbird
     # to be able to send set this back.
-    monkeypatch.setattr(dash, "_sellbird_can_send", lambda: False)
+    async def can_send():
+        return False
+    monkeypatch.setattr(dash, "_sellbird_can_send", can_send)
     asyncio.run(StateManager(db_path=str(db)).init_db())
     return {"db": db, "token": dash.token_store.get()}
 
@@ -182,7 +182,9 @@ def test_no_gmail_button_while_sellbird_can_send_but_a_hand_send_can_still_be_re
         client, env, monkeypatch):
     # Recording "I already emailed them" can only stop Sellbird sending, so it
     # is never refused just because a mailbox is connected now.
-    monkeypatch.setattr(dash, "_sellbird_can_send", lambda: True)
+    async def can_send():
+        return True
+    monkeypatch.setattr(dash, "_sellbird_can_send", can_send)
     _prospect(env, "p1", "a@acme.test", status="queued")
     _campaign(env, "c1", ["p1"])
     _outbox(env, "o1", "p1", "pending_review")
@@ -236,7 +238,7 @@ def test_the_outbox_tab_shows_mail_being_sent_and_surfaces_stuck_mail(client, en
     _prospect(env, "p1", "a@acme.test", status="contacted")
     _outbox(env, "o1", "p1", "sending")
     _sql(env, "UPDATE outbox SET updated_at = ? WHERE id = 'o1'",
-         (datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),))
+         (datetime.now(UTC).replace(tzinfo=None).isoformat(),))
     _outbox(env, "o2", "p1", "sending", step=2)
     _sql(env, "UPDATE outbox SET updated_at = '2026-01-01T00:00:00' WHERE id = 'o2'")
     data = client.get("/api/outbox").json()
@@ -338,7 +340,7 @@ def test_sellbird_can_send(monkeypatch, cfg, env, provider_ok, expected):
     monkeypatch.setattr(sellbird.config, "load_env", lambda: env)
     monkeypatch.setattr(mp, "get_mail_provider", lambda c, e: _Provider(provider_ok))
     # These tests don't use the env fixture, so this is the real check.
-    assert dash._sellbird_can_send() is expected
+    assert asyncio.run(dash._sellbird_can_send()) is expected
 
 
 def test_an_unreadable_config_means_sellbird_might_send(monkeypatch):
@@ -347,7 +349,7 @@ def test_an_unreadable_config_means_sellbird_might_send(monkeypatch):
     def boom():
         raise ValueError("bad yaml")
     monkeypatch.setattr(sellbird.config, "load_config", boom)
-    assert dash._sellbird_can_send() is True
+    assert asyncio.run(dash._sellbird_can_send()) is True
 
 
 def test_marking_twice_says_it_was_already_marked(client, env):

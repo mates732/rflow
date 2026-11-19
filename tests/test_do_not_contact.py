@@ -7,24 +7,31 @@ earlier, so a forbidden company never becomes a row — but only the gate can
 stop a send, so neither check replaces the other.
 """
 
+from datetime import UTC
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from sellbird.config import ComplianceConfig
 from sellbird.gate import (
-    do_not_contact_domain_match, do_not_contact_match, pre_send_check,
+    do_not_contact_domain_match,
+    do_not_contact_match,
+    pre_send_check,
 )
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 BODY = "A short, plain note. Question?"
 
 
 def _now_iso():
-    from datetime import datetime, timezone
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    from datetime import datetime
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 def _prospect(email):
@@ -111,8 +118,10 @@ async def test_an_approved_email_to_a_listed_domain_never_leaves(state):
     pid = await seed_prospect(state, email="jane@acme.example")
     item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.example", subject="hello there",
-        body=BODY, send_at=_now_iso(), status="approved", kind="reply",
+        body=BODY, send_at=_now_iso(), status="pending_review", kind="reply",
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
     provider = FakeProvider()
     sender = make_sender(state, provider)
     sender.config.compliance = ComplianceConfig(do_not_contact=["acme.example"])
@@ -121,7 +130,7 @@ async def test_an_approved_email_to_a_listed_domain_never_leaves(state):
 
     assert provider.sent == [], "an email went to a do-not-contact domain"
     item = await state.get_outbox_item(item_id)
-    assert item["status"] == "failed"
+    assert item["status"] == "cancelled"
     assert "do-not-contact" in item["error"]
 
 
@@ -129,10 +138,12 @@ async def test_an_approved_email_to_a_listed_domain_never_leaves(state):
 async def test_an_unlisted_recipient_still_sends(state):
     """The guard must not cost everyone else their mail."""
     pid = await seed_prospect(state, email="jane@other.example")
-    await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@other.example", subject="hello there",
-        body=BODY, send_at=_now_iso(), status="approved", kind="reply",
+        body=BODY, send_at=_now_iso(), status="pending_review", kind="reply",
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
     provider = FakeProvider()
     sender = make_sender(state, provider)
     sender.config.compliance = ComplianceConfig(do_not_contact=["acme.example"])
@@ -206,7 +217,7 @@ def test_a_wildcard_mailbox_is_the_domain():
 
 
 def test_invisible_characters_and_unicode_dots_are_cleaned():
-    cfg = ComplianceConfig(do_not_contact=["﻿acme.example​", "other．example",
+    cfg = ComplianceConfig(do_not_contact=["﻿acme.example\u200b", "other．example",
                                            "third。example"])
     assert cfg.do_not_contact == ["acme.example", "other.example", "third.example"]
 
@@ -238,10 +249,10 @@ def test_an_entry_that_names_nothing_is_a_config_error(bad):
 
 def test_a_running_sellbird_picks_up_an_edit_to_the_list(tmp_path):
     import shutil
+
     from sellbird.config import live_do_not_contact, load_config
-    from sellbird.paths import PROJECT_ROOT
     path = tmp_path / "sellbird.yaml"
-    shutil.copy(PROJECT_ROOT / "sellbird.yaml", path)
+    shutil.copy(Path(__file__).parent / "fixtures" / "sellbird.yaml", path)
     config = load_config(str(path))
     assert live_do_not_contact(config) == []
     text = path.read_text().replace("  do_not_contact: []", '  do_not_contact: ["acme.example"]')
@@ -258,8 +269,10 @@ async def test_an_approved_cold_email_to_a_listed_domain_never_leaves(state):
     pid = await seed_prospect(state, email="jane@acme.example")
     item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.example", subject="hello there",
-        body=BODY, send_at=_now_iso(), status="approved", kind="sequence",
+        body=BODY, send_at=_now_iso(), status="pending_review", kind="sequence",
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
     provider = FakeProvider()
     sender = make_sender(state, provider)
     sender.config.compliance = ComplianceConfig(do_not_contact=["acme.example"])

@@ -21,6 +21,7 @@ import pytest
 
 import sellbird.brain as brain_mod
 import sellbird.codex as hc
+from sellbird.ai_cost_control import BudgetConfig, CostControlManager
 
 # The Codex provider supports macOS and Linux only (see sellbird.codex).
 pytestmark = pytest.mark.skipif(sys.platform == "win32",
@@ -84,8 +85,18 @@ def soak(monkeypatch, tmp_path):
         def pids(self):
             return [e["pid"] for e in self.entries() if e.get("cmd") == "app-server"]
 
-        def brain(self, state, scenario):
-            brain = Brain(state, BrainConfig(provider="codex", model="gpt-5.5"))
+        def brain(self, state, scenario, budget_manager):
+            brain = Brain(
+                state,
+                BrainConfig(
+                    provider="codex",
+                    model="gpt-5.5",
+                    model_id="gpt-5.5",
+                    pricing_verified=True,
+                    pricing_source="test-only fake Codex runner",
+                ),
+                budget_manager=budget_manager,
+            )
             brain.codex._codex_path = f"codex@{scenario}"
             brain.codex.native_home = native
             return brain
@@ -95,6 +106,23 @@ def soak(monkeypatch, tmp_path):
                                   native_home=native)
 
     return Soak()
+
+
+async def _test_budget_manager(state):
+    manager = CostControlManager(state)
+    await manager.set_pricing(
+        "codex", "gpt-5.5", 2.0, 10.0, source="test-only fake Codex runner"
+    )
+    await manager.set_budget_config(BudgetConfig(
+        daily_budget_usd=1000.0,
+        monthly_budget_usd=10000.0,
+        max_cost_per_job_usd=500.0,
+        max_output_tokens=4096,
+        strict_cost_policy=True,
+    ))
+    activated, reason = await manager.activate_budget()
+    assert activated, reason
+    return manager
 
 
 def _native_identity(home: Path):
@@ -120,7 +148,7 @@ async def _timed(coro):
     started = time.monotonic()
     try:
         return await coro, time.monotonic() - started
-    except BaseException as e:  # noqa: BLE001 - recorded for assertions
+    except (ValueError, TypeError, OSError, RuntimeError) as e:
         return e, time.monotonic() - started
 
 
@@ -128,16 +156,17 @@ async def _timed(coro):
 async def test_soak_mixed_faults_across_concurrent_brains(soak, tmp_path):
     state = StateManager(str(tmp_path / "soak.db"))
     await state.init_db()
+    budget_manager = await _test_budget_manager(state)
     before = _native_identity(soak.native)
 
-    healthy = soak.brain(state, "smart")
-    faulty = soak.brain(state, "smart")         # healthy CLI, faults per prompt
-    isolation = soak.brain(state, "hooks")      # persistent: unsafe config layer
-    auth = soak.brain(state, "logged_out")      # persistent: no ChatGPT account
-    version = soak.brain(state, "old_version")  # persistent: unverified CLI
-    limited = soak.brain(state, "smart")
+    healthy = soak.brain(state, "smart", budget_manager)
+    faulty = soak.brain(state, "smart", budget_manager)         # faults per prompt
+    isolation = soak.brain(state, "hooks", budget_manager)      # unsafe config layer
+    auth = soak.brain(state, "logged_out", budget_manager)      # no ChatGPT account
+    version = soak.brain(state, "old_version", budget_manager)  # unverified CLI
+    limited = soak.brain(state, "smart", budget_manager)
     # Its own Brain: the tool-call fault above (correctly) pauses `faulty`.
-    hanger = soak.brain(state, "smart")
+    hanger = soak.brain(state, "smart", budget_manager)
 
     rounds = 8
     jobs = []

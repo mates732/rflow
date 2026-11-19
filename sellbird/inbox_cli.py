@@ -14,8 +14,15 @@ import sys
 from datetime import date
 
 from sellbird.mailboxes import (
-    HARD_MAX_INBOX_CAP, MAIN, ConnectRefused, MailboxStore, build_provider,
-    check_provider_allows_inboxes, connect_oauth_mailbox, connect_smtp_mailbox, load_inboxes,
+    HARD_MAX_INBOX_CAP,
+    MAIN,
+    ConnectRefused,
+    MailboxStore,
+    build_provider,
+    check_provider_allows_inboxes,
+    connect_oauth_mailbox,
+    connect_smtp_mailbox,
+    load_inboxes,
 )
 from sellbird.secrets import SecretStore, SecretStoreUnavailable
 
@@ -122,7 +129,7 @@ async def print_inbox_list(store: MailboxStore, config, env) -> None:
 async def _test_and_print(provider) -> bool:
     try:
         ok, detail = await provider.test_connection()
-    except Exception as e:
+    except (ValueError, TypeError, OSError) as e:
         ok, detail = False, f"Couldn't check the connection ({type(e).__name__})"
     print(f"\n  {'✓' if ok else '✗'} {detail}\n")
     return ok

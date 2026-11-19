@@ -113,11 +113,16 @@ async def test_the_agent_can_pause_but_never_resume(core):
     ("POST", "/api/settings/env"), ("POST", "/api/signals/status"),
     ("POST", "/api/discover/run"), ("POST", "/api/sending-mode"),
     ("POST", "/api/trulyinbox/connect"), ("GET", "/api/settings"),
-    ("GET", "/api/sellbird/logs"), ("GET", "/api/export/prospects.csv"),
-    ("POST", "/api/prospects/p1/opt-out/undo"), ("POST", "/api/sellbird/start"),
+    ("GET", "/api/export/prospects.csv"),
+    ("POST", "/api/prospects/p1/opt-out/undo"),
     ("POST", "/api/inboxes/x/resume"), ("POST", "/api/inboxes/x/cap"),
     ("POST", "/api/inboxes/x/remove"), ("POST", "/api/inboxes/x/name"),
     ("POST", "/api/campaigns/c/inboxes"),
+    ("GET", "/api/operator/status"), ("GET", "/api/operator/controls"),
+    ("POST", "/api/operator/automations"), ("POST", "/api/operator/controls"),
+    ("GET", "/api/project-files"), ("GET", "/api/project-files/read"),
+    ("GET", "/api/project-files/search"), ("POST", "/api/project-files/index"),
+    ("POST", "/api/project-files/summarize"),
 ])
 @pytest.mark.asyncio
 async def test_everything_else_is_the_users(core, method, path):
@@ -199,4 +204,6 @@ def test_a_bad_dashboard_file_is_no_dashboard(tmp_path, text):
 def test_instance_needs_no_token():
     from fastapi.testclient import TestClient
     with TestClient(dash.app, base_url=ORIGIN) as http:
-        assert http.get("/api/instance").json() == {"instance": dash.INSTANCE_ID}
+        info = http.get("/api/instance").json()
+        assert info["instance"] == dash.INSTANCE_ID
+        assert set(info) == {"instance", "code_version", "stale", "pid"}

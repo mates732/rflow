@@ -3,7 +3,7 @@
 import json
 import os
 import tempfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -14,8 +14,6 @@ from sellbird.integrations.mail_provider import InboundMessage, MailProvider, Se
 from sellbird.integrations.smtp_mail import SmtpImapProvider, SmtpSettings
 from sellbird.mailboxes import MAIN, ConnectRefused, MailboxStore
 from sellbird.secrets import MemorySecretBackend, SecretStore
-from sellbird.state import StateManager
-
 from tests.test_outbox_native import Cfg, Env, StubBrain, seed_campaign, seed_prospect
 
 
@@ -56,6 +54,9 @@ async def store():
     with tempfile.TemporaryDirectory() as tmp:
         s = MailboxStore(os.path.join(tmp, "test.db"))
         await s.init_db()
+        from sellbird.operator_center import set_automation
+
+        await set_automation(s, "initial_cold_outreach", True)
         yield s
 
 
@@ -267,6 +268,9 @@ async def test_new_threads_spread_and_each_thread_keeps_its_inbox(store, boxes):
 
 @pytest.mark.asyncio
 async def test_a_follow_up_leaves_from_the_inbox_that_started_the_thread(store, boxes):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(store, "follow_up_automation", True)
     main = Box("sellbird@x.co")
     side = await add_inbox(store, "two@side.co")
     pid = await seed_prospect(store)
@@ -281,10 +285,10 @@ async def test_a_follow_up_leaves_from_the_inbox_that_started_the_thread(store, 
     await store.set_campaign_pool(campaign.id, [])
     async with store._connect() as db:
         await db.execute("UPDATE outbox SET send_at = ? WHERE step = 2",
-                         ((datetime.now(timezone.utc) - timedelta(days=1)).replace(tzinfo=None)
+                         ((datetime.now(UTC) - timedelta(days=1)).replace(tzinfo=None)
                           .isoformat(),))
         await db.execute("UPDATE outbox SET sent_at = ? WHERE step = 1",
-                         ((datetime.now(timezone.utc) - timedelta(days=4)).replace(tzinfo=None)
+                         ((datetime.now(UTC) - timedelta(days=4)).replace(tzinfo=None)
                           .isoformat(),))
         await db.commit()
     await sender._run_native()
@@ -319,9 +323,7 @@ async def test_a_paused_inbox_hands_its_unsent_first_emails_on(store, boxes):
 
     await store.set_pause(side, "testing")
     await store.set_campaign_pool(campaign.id, [])
-    async with store._connect() as db:
-        await db.execute("UPDATE outbox SET status = 'approved'")
-        await db.commit()
+    assert await store.approve_outbox() == 1
     await sender._run_native()
     assert len(main.sent) == 1 and boxes["two@side.co"].sent == []
     assert {r["mailbox_id"] for r in await store.get_outbox()} == {MAIN}
@@ -342,6 +344,9 @@ async def test_no_inbox_for_a_campaign_holds_its_email(store, boxes):
 
 @pytest.mark.asyncio
 async def test_a_removed_inbox_ends_the_threads_it_started(store, boxes):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(store, "follow_up_automation", True)
     main = Box("sellbird@x.co")
     side = await add_inbox(store, "two@side.co")
     pid = await seed_prospect(store)
@@ -384,17 +389,20 @@ async def test_a_reply_is_answered_from_the_inbox_it_arrived_in(store, boxes):
     await handler._run_native()                           # builds the side Box
     boxes["two@side.co"].inbound = [InboundMessage(
         provider_id="r1", from_email="jane@acme.com", subject="hi",
-        body="What does it cost?", message_id="<their@1>")]
+        body="What does the service do?", message_id="<their@1>")]
     assert await handler._run_native() is True
+    from sellbird.operator_center import stage_inbox_reply
+
+    inbound = (await store.list_inbox_messages(folder="inbox"))[0]
+    reply_id = await stage_inbox_reply(
+        store, inbound["id"], "Thanks for asking. The operator will follow up.")
     reply = next(r for r in await store.get_outbox() if r["kind"] == "reply")
+    assert reply["status"] == "pending_review"
     assert reply["mailbox_id"] == side
-    convo = await store.get_conversations_by_status("open")
-    assert await store.conversation_mailbox(convo[0].id) == side
+    assert await store.conversation_mailbox(inbound["conversation_id"]) == side
     assert boxes["two@side.co"].confirmed >= 1
 
-    async with store._connect() as db:
-        await db.execute("UPDATE outbox SET status = 'approved' WHERE kind = 'reply'")
-        await db.commit()
+    await store.approve_outbox(reply_id)
     await sender_for(store, main)._run_native()
     assert [m["in_reply_to"] for m in boxes["two@side.co"].sent] == ["<their@1>"]
     assert main.sent == []
@@ -434,6 +442,7 @@ async def test_inbox_providers_are_kept_while_their_row_is_unchanged(store, boxe
 @pytest.mark.asyncio
 async def test_the_cli_pauses_caps_and_lists(store, boxes, capsys):
     from argparse import Namespace
+
     from sellbird import inbox_cli
     await add_inbox(store, "two@side.co")
     secrets = SecretStore(backend=MemorySecretBackend(), env={})

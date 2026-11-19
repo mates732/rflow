@@ -197,6 +197,7 @@ async def test_a_send_that_may_have_gone_out_keeps_the_draft(graph):
 
 def signed_config(logo):
     from types import SimpleNamespace
+
     from sellbird.config import SignatureConfig
     return SimpleNamespace(
         persona=SimpleNamespace(email="owner@sender.example", company="Acme"),
@@ -270,6 +271,7 @@ async def test_inbox_is_read_without_changing_it(graph):
          "from": {"emailAddress": {"address": "Jane@Acme.com"}},
          "body": {"contentType": "text", "content": "Sounds good."},
          "internetMessageId": "<r1@acme.com>", "conversationId": "c1",
+         "hasAttachments": True,
          "receivedDateTime": "2026-10-14T15:00:00Z",
          "internetMessageHeaders": [{"name": "In-Reply-To", "value": "<draft1@sender.example>"}]},
         {"id": "m2", "subject": "Undeliverable: booking",
@@ -287,6 +289,7 @@ async def test_inbox_is_read_without_changing_it(graph):
     assert jane.body == "Sounds good."
     assert jane.thread_ref == "m1"           # what createReply needs
     assert jane.in_reply_to == "<draft1@sender.example>"
+    assert jane.has_attachments
     assert bounce.is_bounce and bounce.in_reply_to == "<draft2@sender.example>"
 
     listing = [r for r in graph.requests if r.url.path.endswith("/inbox/messages")][0]
@@ -315,6 +318,7 @@ async def test_not_authorized_raises(graph):
 async def test_handler_holds_sends_when_graph_is_down(graph, tmp_path):
     """End to end with the handler: a Graph outage is a failed read."""
     import os
+
     from sellbird.agents.handler import Handler
     from sellbird.state import StateManager
     from tests.test_outbox_native import Cfg, StubBrain
@@ -611,6 +615,7 @@ async def test_malformed_identity_response_raises(graph):
 
 async def _handler_with_prospect(tmp_path, graph):
     import os
+
     from sellbird.state import StateManager
     from tests.test_outbox_native import _now_iso, make_handler, seed_prospect
 

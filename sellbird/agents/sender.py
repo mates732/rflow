@@ -14,31 +14,62 @@ import asyncio
 import logging
 import random
 import re
+import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
+from sellbird import extensions
 from sellbird.brain import Brain
 from sellbird.config import (
-    SellbirdConfig, EnvConfig, cold_daily_cap, compliance_footer_lines, compliance_notice,
-    compliance_of, live_do_not_contact, operator_timezone, send_window_of,
+    EnvConfig,
+    SellbirdConfig,
+    cold_daily_cap,
+    compliance_footer_lines,
+    compliance_notice,
+    compliance_of,
+    live_do_not_contact,
+    operator_timezone,
+    send_window_of,
+    sending_mode_of,
 )
-from sellbird import extensions
+from sellbird.email_style import style_problems
 from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
-from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
-from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
 from sellbird.integrations.instantly import InstantlyClient
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS, get_mail_provider
 from sellbird.integrations.precleared import (
-    UNKNOWN_ATTEMPTS, UNKNOWN_RETRY_AFTER, PreclearedClient, clear_hold, record_hold,
+    UNKNOWN_ATTEMPTS,
+    UNKNOWN_RETRY_AFTER,
+    PreclearedClient,
+    clear_hold,
+    record_hold,
 )
 from sellbird.integrations.signature import signature_problem
-from sellbird.email_style import style_problems
 from sellbird.mailboxes import Inboxes, load_inboxes
+from sellbird.send_hooks import (
+    NO_HEADERS_HOLD,
+    SendCheck,
+    SendHookError,
+    extra_headers,
+    first_verdict,
+)
+from sellbird.send_window import (
+    in_window,
+    next_send_time,
+    recipient_country,
+    recipient_zone,
+)
 from sellbird.sending_mode import SIGNATURE_HOLD_PREFIX, sync_sending_mode
 from sellbird.state import (
-    AUTOPILOT_OFF_REASON, COLLEAGUE_REPLIED, HAND_SENT_REASON, HELD_FOR_REVIEW,
-    MANUAL_SEND_KEY, MAYBE_SENT_PREFIX, MOVED_BACK_PREFIXES, RECHECK_PREFIX,
-    UNKNOWN_HOLD_PREFIX, StateManager,
+    AUTOPILOT_OFF_REASON,
+    COLLEAGUE_REPLIED,
+    HAND_SENT_REASON,
+    HELD_FOR_REVIEW,
+    MANUAL_SEND_KEY,
+    MAYBE_SENT_PREFIX,
+    MOVED_BACK_PREFIXES,
+    RECHECK_PREFIX,
+    UNKNOWN_HOLD_PREFIX,
+    StateManager,
 )
 
 # A follow-up waits at least this long after the email it follows went out,
@@ -82,15 +113,96 @@ SENDABLE_EMAIL_STATUSES = {"verified"}
 SENDABLE_EMAIL_STATUSES_WITH_RISKY = {"verified", "risky"}
 
 
+def _outbox_approval_matches_content(item: dict) -> bool:
+    if item.get("status") not in {"approved", "sending"}:
+        return False
+    from sellbird.state import _outbox_content_hash
+
+    digest = _outbox_content_hash(
+        item.get("to_email", ""), item.get("subject", ""), item.get("body", "")
+    )
+    return (
+        str(item.get("approved_recipient") or "").strip().lower()
+        == str(item.get("to_email") or "").strip().lower()
+        and item.get("content_sha256") == digest
+        and item.get("approved_content_sha256") == digest
+    )
+
+
+def _human_approved_outbox_item(item: dict) -> bool:
+    approver = str(item.get("approved_by") or "").strip()
+    return (
+        bool(approver)
+        and approver not in {"autopilot", "earlier"}
+        and _outbox_approval_matches_content(item)
+    )
+
+
+def _autopilot_approved_outbox_item(item: dict) -> bool:
+    return (
+        item.get("approved_by") == "autopilot"
+        and _outbox_approval_matches_content(item)
+    )
+
+
 def _utcnow() -> datetime:
     """Naive UTC now, as the outbox stores times. Tests pin it."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _local_now() -> datetime:
     """Timezone-aware local now, for "today" counted from local midnight.
     Tests pin it."""
     return datetime.now().astimezone()
+
+
+async def _autopilot_reply_still_allowed(state, config, item: dict) -> tuple[bool, str]:
+    """Revalidate the exact inbound answer, conversation claim, and policy."""
+    inbound_id = str(item.get("campaign_id") or "").removeprefix("inbox:")
+    conversation_id = str(item.get("conversation_id") or "")
+    if not inbound_id or not conversation_id:
+        return False, inbound_id
+    inbound = await state.get_inbox_message(inbound_id)
+    if not inbound or inbound.get("conversation_id") != conversation_id:
+        return False, inbound_id
+    analysis = inbound.get("analysis") or {}
+    review = analysis.get("review") or {}
+    category = str(inbound.get("category") or "")
+    autonomy = await state.get_conversation_automation_state(conversation_id)
+    from sellbird.operator_center import (
+        REPLY_MODE_KEY,
+        _calendar_booking_url,
+        automatic_reply_allowed,
+        controls,
+    )
+    from sellbird.state import _outbox_content_hash
+
+    current = await controls(state)
+    digest = _outbox_content_hash(
+        item.get("to_email") or "", item.get("subject") or "", item.get("body") or "",
+    )
+    if category == "availability":
+        evidence = (analysis.get("policy_evidence") or {}).get("booking_url")
+        if evidence != _calendar_booking_url(config):
+            return False, inbound_id
+    allowed = (
+        await state.get_setting(REPLY_MODE_KEY) == "guarded_automation"
+        and sending_mode_of(config.channels.email) == "automatic"
+        and config.channels.email.provider in NATIVE_PROVIDERS
+        and await automatic_reply_allowed(state, category, analysis=analysis)
+        and autonomy.get("state") == "auto_reply_pending"
+        and autonomy.get("message_id") == inbound_id
+        and await state.latest_inbox_message_id(conversation_id) == inbound_id
+        and item.get("body") == analysis.get("draft_reply")
+        and review.get("approved_response") == item.get("body")
+        and item.get("content_sha256") == digest
+        and item.get("approved_content_sha256") == digest
+        and item.get("approved_recipient", "").strip().lower()
+        == item.get("to_email", "").strip().lower()
+        and await state.count_conversation_automatic_replies(conversation_id)
+        <= current["max_auto_interactions_per_conversation"]
+    )
+    return bool(allowed), inbound_id
 
 
 class Sender:
@@ -105,8 +217,10 @@ class Sender:
         self.state = state
         self.config = config
         self.env = env
-        self.instantly = InstantlyClient(env.instantly_api_key)
+        self.instantly = InstantlyClient(env.instantly_api_key, config=config, state=state)
         self.provider = get_mail_provider(config, env)
+        if self.provider is not None:
+            self.provider.outreach_state = state
         # Every inbox this cycle may send from (sellbird.mailboxes), read once
         # per run; None outside a run. Tests pass a SecretStore for extra inboxes.
         self.inboxes: Inboxes | None = None
@@ -162,7 +276,7 @@ class Sender:
         the whole drain (replies included)."""
         try:
             return await self._send_zone(prospect, country, given, names)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(
                 f"Sender: couldn't work out the time zone for "
                 f"{getattr(prospect, 'email', '?')}, using quiet_hours.timezone: {e}")
@@ -175,7 +289,7 @@ class Sender:
         works out itself, instead of stopping the drain."""
         try:
             return await recipient_country(self.state, prospect)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(
                 f"Sender: couldn't work out the country for "
                 f"{getattr(prospect, 'email', '?')}, leaving it to Precleared: {e}")
@@ -195,7 +309,7 @@ class Sender:
             try:
                 record = await self.state.get_company(prospect.company_id)
                 company = (getattr(record, "name", "") or "") if record else ""
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.warning(
                     f"Sender: couldn't load the company for "
                     f"{getattr(prospect, 'email', '?')}, using the prospect's own: {e}")
@@ -240,10 +354,10 @@ class Sender:
             midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
             if cold_daily_cap(email) - await self.state.count_outbox_sent_today(
                     kind="sequence",
-                    since=midnight.astimezone(timezone.utc).replace(tzinfo=None).isoformat()) <= 0:
+                    since=midnight.astimezone(UTC).replace(tzinfo=None).isoformat()) <= 0:
                 return False
         now = _utcnow()
-        due_before = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        due_before = datetime.now(UTC).replace(tzinfo=None).isoformat()
         due = await self.state.get_outbox(
             status="approved", due_before=due_before,
             limit=QUIET_HOURS_SCAN, skip_unready_follow_ups=True, kind="sequence",
@@ -287,8 +401,35 @@ class Sender:
 
     async def run(self):
         """Deploy campaigns — natively through the outbox, or via Instantly."""
+        from sellbird import outreach
+        from sellbird.operator_center import automation_allowed
+        await self.state.bind_outreach_policy(self.config)
+        if not await automation_allowed(self.state, "outbound_email_sending"):
+            logger.info("Sender: outbound email sending is disabled.")
+            await self.state.note_sends_held("Operator outbound sending control is disabled")
+            return
+        if await self.state.get_setting(KILL_SWITCH_KEY):
+            logger.info("Sender: sending paused.")
+            return
+        if outreach.enabled(self.config):
+            problems = outreach.configuration_problems(self.config)
+            problem = await outreach.activation_problem(self.state, self.config)
+            if problem:
+                problems.append(problem)
+            if problems:
+                await outreach.record_block(self.state, "", problems)
+                return
         if not self.config.channels.email.enabled:
             logger.info("Sender: Email channel disabled. Skipping.")
+            return
+
+        workflow = getattr(self.config, "daily_workflow", None)
+        acquisition_mode = bool(
+            workflow and workflow.enabled and workflow.mode in ("draft", "outreach"))
+        if acquisition_mode and not self.is_native:
+            reason = "Acquisition mode requires native, manually reviewed Outbox sending"
+            logger.warning("Sender: %s; holding.", reason)
+            await self.state.note_sends_held(reason)
             return
 
         if self.is_native:
@@ -312,7 +453,7 @@ class Sender:
         for campaign in draft_campaigns:
             try:
                 await self._deploy_campaign(campaign)
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.error(f"Sender: Failed to deploy campaign {campaign.name}: {e}")
 
     def _validate_sequence(self, campaign) -> bool:
@@ -350,11 +491,33 @@ class Sender:
         return kept
 
     async def _deploy_campaign(self, campaign):
+        await self.state.bind_outreach_policy(self.config)
         """Deploy a single campaign to Instantly. Idempotent: safe to retry."""
+        from sellbird.operator_center import automation_allowed
+        if (any(step.step > 1 for step in campaign.sequence)
+                and not await automation_allowed(self.state, "follow_up_automation")):
+            await self.state.note_sends_held(
+                "Instantly sequence contains follow-ups while follow-up automation is disabled")
+            return
         # Instantly owns campaign scheduling and has no per-message outbox
         # approval here. Fail closed rather than silently bypass the setting,
         # including retries of an already-created remote campaign.
         await sync_sending_mode(self.config, self.state)
+        from sellbird import outreach
+        if outreach.single_operator_mode(self.state):
+            await self.state.log_action(
+                "instantly_campaign_blocked", "sender",
+                {"campaign_id": campaign.id,
+                 "reason": "single-operator mode requires per-email approval"},
+            )
+            logger.warning(
+                "Sender: Instantly campaign held because single-operator mode "
+                "requires manual per-email approval."
+            )
+            return
+        if outreach.enabled(self.config):
+            await outreach.record_block(self.state, "", ["strict outreach cannot deploy through Instantly"])
+            return
         if getattr(self.config.channels.email, "require_approval", True):
             logger.warning(
                 "Sender: Instantly campaign held because require_approval is true. "
@@ -573,15 +736,14 @@ class Sender:
         """
         from sellbird import storage
         midnight = _local_now().replace(hour=0, minute=0, second=0, microsecond=0)
-        since = midnight.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
-        async with storage.connect(self.state.db_path) as db:
-            async with db.execute(
-                "SELECT COUNT(*) FROM prospects "
-                "WHERE status = 'contacted' AND datetime(updated_at) >= datetime(?)",
-                (since,),
-            ) as cursor:
-                row = await cursor.fetchone()
-                return row[0] if row else 0
+        since = midnight.astimezone(UTC).replace(tzinfo=None).isoformat()
+        async with storage.connect(self.state.db_path) as db, db.execute(
+            "SELECT COUNT(*) FROM prospects "
+            "WHERE status = 'contacted' AND datetime(updated_at) >= datetime(?)",
+            (since,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            return row[0] if row else 0
 
     # ── Native provider flow (Gmail / SMTP via the outbox) ──
 
@@ -602,6 +764,10 @@ class Sender:
                 "or `sellbird sending resume` once the cause is fixed."
             )
             return
+        from sellbird.operator_center import automation_status
+        if (await automation_status(self.state))["pause_all"]:
+            logger.info("Sender: Operator Pause All is active.")
+            return
 
         # Read once, before staging, so a new thread only goes to an inbox
         # that can send, and each pick sees the threads assigned before it.
@@ -610,7 +776,7 @@ class Sender:
             for campaign in await self.state.get_campaigns_by_status("draft"):
                 try:
                     await self._stage_campaign_native(campaign)
-                except Exception as e:
+                except (ValueError, TypeError, OSError) as e:
                     logger.error(f"Sender: staging '{campaign.name}' failed: {e}")
 
             await self._drain_due()
@@ -644,13 +810,25 @@ class Sender:
 
     async def _stage_campaign_native(self, campaign):
         """Render + schedule a draft campaign's emails into the outbox."""
+        from sellbird.operator_center import automation_allowed
+
         if not self._validate_sequence(campaign):
             await self.state.update_campaign(campaign.id, status="failed")
             return
 
         await sync_sending_mode(self.config, self.state)
-        require_approval = getattr(
-            self.config.channels.email, "require_approval", True
+        from sellbird.outreach import single_operator_mode
+        workflow = getattr(self.config, "daily_workflow", None)
+        acquisition_mode = bool(
+            workflow and workflow.enabled and workflow.mode in ("draft", "outreach"))
+        reviewed_acquisition = False
+        if acquisition_mode:
+            from sellbird import reviewed_sending
+            reviewed_acquisition = reviewed_sending.enabled(self.config)
+        require_approval = (
+            sending_mode_of(self.config.channels.email) != "automatic"
+            or reviewed_acquisition
+            or single_operator_mode(self.state)
         )
         initial_status = "pending_review" if require_approval else "approved"
         allow_risky = getattr(self.config.channels.email, "send_to_risky", False)
@@ -691,7 +869,15 @@ class Sender:
             cumulative_days = 0
             new_rows = 0
             for step in campaign.sequence:
-                if step.step > 1 and not getattr(self.config.channels.email, "follow_ups", True):
+                workflow = getattr(self.config, "daily_workflow", None)
+                acquisition_mode = bool(
+                    workflow and workflow.enabled and workflow.mode == "outreach")
+                if step.step > 1 and (
+                    acquisition_mode
+                    or not await automation_allowed(
+                        self.state, "follow_up_automation")
+                    or not getattr(self.config.channels.email, "follow_ups", True)
+                ):
                     continue    # first email only; a reply is still answered
                 cumulative_days += max(0, step.delay_days)
                 send_at = now + timedelta(days=cumulative_days)
@@ -754,7 +940,8 @@ class Sender:
 
     def _outgoing_body(self, item: dict) -> str:
         """The exact body that goes out: cold email gets the footer, replies don't."""
-        if item["kind"] == "sequence":
+        from sellbird import reviewed_sending
+        if item["kind"] == "sequence" or reviewed_sending.enabled(self.config):
             return self._with_footer(item["body"])
         return item["body"]
 
@@ -769,6 +956,13 @@ class Sender:
         """
         if item["kind"] != "sequence" or int(item["step"]) <= 1:
             return None
+        from sellbird import reviewed_sending
+        if reviewed_sending.enabled(self.config):
+            prospect = prospect or await self.state.get_prospect(item["prospect_id"])
+            if not prospect:
+                return "failed", "prospect missing"
+            problem = await reviewed_sending.content_problem(self.state, self.config, item, prospect)
+            return ("failed", problem) if problem else None
         prev = await self.state.get_previous_step(item)
         if prev is None:
             return None
@@ -812,11 +1006,76 @@ class Sender:
             error=f"{prefix}{retry_at:%Y-%m-%d %H:%M} UTC: {reason}"[:300])
         return retry_at
 
+    async def _record_claim_delivery(
+        self, item: dict, body: str, *, decision: str, confirmation: dict,
+    ) -> None:
+        await self.state.validate_outbox_claims(
+            item["id"],
+            freshness_days=getattr(
+                getattr(self.config, "evidence", None), "freshness_days", {}
+            ),
+            final_decision=decision,
+            subject=item.get("subject", ""),
+            body=body,
+            provider_confirmation=confirmation,
+        )
+
     async def _blocked(self, item: dict, prospect, allow_risky: bool) -> tuple[str, str] | None:
         """Why this email must not go out, as (status, error), or None."""
+        await self.state.bind_outreach_policy(self.config)
         await sync_sending_mode(self.config, self.state)   # "Turn off autopilot" counts at once
         if prospect is None:
             return "failed", "prospect missing"
+        from sellbird.operator_center import scope_pause_reason
+
+        paused_scope = await scope_pause_reason(
+            self.state, company_id=str(getattr(prospect, "company_id", "") or ""),
+            contact_id=str(getattr(prospect, "id", "") or ""),
+        )
+        if paused_scope:
+            return "cancelled", paused_scope
+        from sellbird import outreach
+        strict_outreach = outreach.enabled(self.config)
+        human_reply = outreach.human_reviewed_reply(item)
+        single_operator = outreach.single_operator_mode(self.state)
+        single_operator_review = single_operator and not (
+            item.get("kind") == "reply" and item.get("approved_by") == "autopilot"
+        )
+        if strict_outreach or single_operator_review:
+            problems = await outreach.eligibility_problems(
+                self.state, self.config, prospect, item=item)
+            if strict_outreach:
+                from sellbird import reviewed_sending
+                reviewed = reviewed_sending.enabled(self.config)
+                if not self.config.channels.email.enabled:
+                    problems.append("email channel disabled")
+                if await self.state.get_setting(KILL_SWITCH_KEY):
+                    problems.append("sending paused")
+                problem = await outreach.mailbox_problem(self.state, self.config)
+                if problem:
+                    problems.append(problem)
+                if reviewed:
+                    problem = await reviewed_sending.content_problem(
+                        self.state, self.config, item, prospect)
+                    if problem:
+                        problems.append(problem)
+                elif not human_reply and (item["kind"] != "sequence" or item["step"] != 1):
+                    problems.append("no approved rule for automated replies or follow-ups")
+                if not reviewed and not human_reply and (
+                    item["subject"] != outreach.SUBJECT
+                    or item["body"] != outreach.draft(self.config, prospect)
+                ):
+                    problems.append("message differs from the evidence-only Czech template")
+            if problems:
+                await outreach.record_block(self.state, prospect.company_id, problems)
+                status = outreach.eligibility_status(problems)
+                return status, (
+                    "strict outreach: " if strict_outreach else "single-operator mode: "
+                ) + "; ".join(problems)[:250]
+        workflow = getattr(self.config, "daily_workflow", None)
+        if (workflow and workflow.enabled and workflow.mode == "outreach"
+                and item["kind"] == "sequence" and item["step"] > 1):
+            return "pending_review", "follow-ups are disabled in acquisition mode until separately approved"
         # A suppressed address or domain is never emailed, whatever the kind.
         suppressed = await self.state.is_suppressed(item["to_email"])
         if suppressed:
@@ -837,6 +1096,18 @@ class Sender:
             colleague = await self.state.colleague_who_replied(prospect.id)
             if colleague:
                 return "cancelled", f"{COLLEAGUE_REPLIED} ({colleague})"
+        workflow = getattr(self.config, "daily_workflow", None)
+        manual_acquisition = bool(
+            workflow and workflow.enabled and workflow.mode in ("draft", "outreach"))
+        reviewed_acquisition = False
+        if manual_acquisition:
+            from sellbird import reviewed_sending
+            reviewed_acquisition = reviewed_sending.enabled(self.config)
+        human_approved = _human_approved_outbox_item(item)
+        if (manual_acquisition and not human_approved
+                and (sending_mode_of(self.config.channels.email) != "automatic"
+                     or reviewed_acquisition)):
+            return "pending_review", "manual approval is required in acquisition mode"
         # Sellbird's writing rules (no dashes, no exclamation marks, no AI
         # phrases): a draft that breaks them waits for an edit instead of
         # going out. Length and shape were checked when it was written, so an
@@ -858,12 +1129,18 @@ class Sender:
                 f"Sender: gate blocked email to {item['to_email']}: "
                 f"{gate.reasons}"
             )
-            return "failed", "gate: " + "; ".join(gate.reasons)[:300]
+            from sellbird import outreach
+            status = outreach.eligibility_status(gate.reasons)
+            return status, "gate: " + "; ".join(gate.reasons)[:300]
         if (item.get("approved_by") == "autopilot"
                 and getattr(self.config.channels.email, "require_approval", True)):
             # Autopilot approved it, and autopilot has since been turned off.
             return "pending_review", AUTOPILOT_OFF_REASON
-        if item.get("approved_by") != "you":
+        if not human_approved and not _autopilot_approved_outbox_item(item):
+            return "pending_review", (
+                "outbox approval is missing or does not match the current content"
+            )
+        if not human_approved:
             # Nobody approved this one (autopilot): what a planted
             # instruction would add sends it back to you instead.
             held = autopilot_review(item["subject"], self._outgoing_body(item), self.config,
@@ -871,6 +1148,28 @@ class Sender:
             if held:
                 logger.warning(f"Sender: holding email to {item['to_email']} for review: {held}")
                 return "pending_review", (HELD_FOR_REVIEW + "; ".join(held))[:300]
+        evidence_policy = getattr(
+            getattr(self.config, "evidence", None), "freshness_days", {}
+        )
+        claim_review = await self.state.validate_outbox_claims(
+            item["id"], freshness_days=evidence_policy,
+            final_decision=(
+                "operator_approved_delivery_check"
+                if human_approved
+                else "automatic_delivery_check"
+            ),
+            subject=item["subject"],
+            body=self._outgoing_body(item),
+        )
+        if not claim_review["safe_for_automatic_send"] and not human_approved:
+            warning = "; ".join(claim_review.get("warnings") or [
+                "one or more claims lack current direct evidence"
+            ])
+            logger.warning(
+                "Sender: holding email to %s for unsupported factual claims.",
+                item["to_email"],
+            )
+            return "pending_review", ("claim validation: " + warning)[:300]
         # Extensions' send rules (sellbird.send_hooks): after every built-in
         # check, so they can only hold or cancel, never let through.
         rules = extensions.registry().send_rules
@@ -882,7 +1181,7 @@ class Sender:
                 return verdict
         return None
 
-    async def _drain_due(self):
+    async def _drain_due(self, *, item_id: str | None = None):
         """Send due, approved outbox items through the provider."""
         if self.precleared is None:
             # Check switched off: cold email no longer waits on it, so a
@@ -910,24 +1209,34 @@ class Sender:
             await self.state.note_sends_held(f"{SIGNATURE_HOLD_PREFIX}{problem}")
             return
 
-        max_daily = self.config.channels.email.max_daily_sends
+        workflow = getattr(self.config, "daily_workflow", None)
+        acquisition_mode = bool(
+            workflow and workflow.enabled and workflow.mode == "outreach")
+        configured_cap = self.config.channels.email.max_daily_sends
+        max_daily = min(configured_cap, 5) if acquisition_mode else configured_cap
+        from sellbird import reviewed_sending
+        reviewed = reviewed_sending.enabled(self.config)
         sent_today = await self.state.count_outbox_sent_today()
         # Each inbox sends up to MAX_SENDS_PER_CYCLE a cycle; max_daily_sends
         # stays the ceiling on everything sent in a day.
         per_cycle = MAX_SENDS_PER_CYCLE * (len(inboxes.sendable()) if inboxes else 1)
-        budget = min(per_cycle, max_daily - sent_today)
+        budget = min(per_cycle, max_daily - sent_today) if (not reviewed or acquisition_mode) else per_cycle
+        if item_id is not None:
+            budget = min(budget, 1)
         if budget <= 0:
             logger.info(f"Sender: daily send cap reached ({sent_today}/{max_daily}).")
             return
         # Cold email has its own cap under the warmup ramp; replies don't.
         # Counted from local midnight, the day the ramp counts in.
         cold_cap = cold_daily_cap(self.config.channels.email)
+        if acquisition_mode:
+            cold_cap = min(cold_cap, 5)
         midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
         cold_left = cold_cap - await self.state.count_outbox_sent_today(
             kind="sequence",
-            since=midnight.astimezone(timezone.utc).replace(tzinfo=None).isoformat())
+            since=midnight.astimezone(UTC).replace(tzinfo=None).isoformat())
 
-        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        now = datetime.now(UTC).replace(tzinfo=None).isoformat()
         # In quiet hours only cold email can go, so only cold email is
         # fetched: replies due ahead of it can't fill the page.
         due = await self.state.get_outbox(
@@ -945,7 +1254,7 @@ class Sender:
             exclude_kind="sequence",
         )
         extra = [item for item in unchecked if item["id"] not in seen]
-        if self.precleared is not None:
+        if self.precleared is not None or reviewed:
             # First emails waiting on Precleared keep their place and could
             # fill the page too, hiding follow-ups to people already cleared,
             # which a stored verdict lets go out. Fetched on their own as well.
@@ -960,6 +1269,19 @@ class Sender:
                 due + extra,
                 key=lambda i: (i.get("send_at") or "", i.get("created_at") or ""),
             )
+        if item_id is not None:
+            selected = await self.state.get_outbox_item(item_id)
+            scheduled_at = selected.get("send_at") if selected else None
+            try:
+                scheduled = datetime.fromisoformat(scheduled_at) if scheduled_at else None
+                if scheduled and scheduled.tzinfo:
+                    scheduled = scheduled.astimezone(UTC).replace(tzinfo=None)
+                due_at = datetime.fromisoformat(now)
+                is_due = scheduled is None or scheduled <= due_at
+            except (TypeError, ValueError):
+                is_due = False
+            due = ([selected] if selected and selected["status"] == "approved" and is_due
+                   else [])
         if not due:
             return
 
@@ -991,6 +1313,9 @@ class Sender:
         for item in due:
             if sent >= budget:
                 break
+            from sellbird.operator_center import automation_allowed
+            if not await automation_allowed(self.state, "outbound_email_sending"):
+                break
             if self.cold_only and item["kind"] != "sequence":
                 continue  # quiet hours: replies wait for the operator's hours
             provider, inbox = self.provider, None
@@ -1010,8 +1335,14 @@ class Sender:
                     held_cold += 1
                     continue
                 provider = inbox.provider
-            elif item["kind"] == "sequence" and sent_cold >= cold_left:
+            elif not reviewed and item["kind"] == "sequence" and sent_cold >= cold_left:
                 held_cold += 1
+                continue
+            from sellbird import outreach
+            if outreach.enabled(self.config) and outreach.sender_problem(provider, self.config):
+                await self.state.update_outbox_item(
+                    item["id"], expected_status="approved", status="failed",
+                    error="strict outreach: unreviewed sending identity/provider")
                 continue
             needs_check = self.precleared is not None and item["kind"] == "sequence"
 
@@ -1019,8 +1350,15 @@ class Sender:
             blocked = await self._blocked(item, prospect, allow_risky)
             if blocked:
                 await self.state.update_outbox_item(
-                    item["id"], status=blocked[0], error=blocked[1])
+                    item["id"], expected_status="approved", status=blocked[0], error=blocked[1])
                 continue
+            if item["kind"] == "sequence" and item.get("approved_by") == "autopilot":
+                policy = (
+                    "initial_cold_outreach" if int(item["step"]) == 1
+                    else "follow_up_automation"
+                )
+                if not await automation_allowed(self.state, policy):
+                    continue
             order = await self._follow_up_order(item, prospect)
             if order == "wait":
                 continue
@@ -1150,6 +1488,24 @@ class Sender:
             # Send the email as it is now, not as the queue read it: it may
             # have been edited and approved again since.
             item = await self.state.get_outbox_item(item["id"]) or item
+            if item.get("kind") == "reply" and item.get("approved_by") == "autopilot":
+                still_allowed, inbound_id = await _autopilot_reply_still_allowed(
+                    self.state, self.config, item)
+                if not still_allowed:
+                    await self.state.hold_automatic_inbox_reply(
+                        item["id"], "guarded automation or a required permission is no longer active")
+                    if item.get("conversation_id"):
+                        await self.state.set_conversation_automation_state(
+                            item["conversation_id"], "awaiting_operator",
+                            message_id=inbound_id,
+                            actor="sender", reason="automatic reply failed final policy recheck",
+                            expected_states={"processing", "auto_reply_pending"},
+                        )
+                    await self.state.log_action(
+                        "claude_auto_reply_held", "sender",
+                        {"outbox_id": item["id"], "reason": "guarded_permission_changed"},
+                    )
+                    continue
             # Whatever landed between the checks above and the claim (a reply
             # sets the status before it cancels) is caught here, with fresh
             # data. From now on nothing else can cancel this email.
@@ -1173,26 +1529,142 @@ class Sender:
                 await self.state.update_outbox_item(item["id"], status="approved",
                                                     error=f"held: {NO_HEADERS_HOLD}")
                 continue
+            sequence_policy = (
+                "initial_cold_outreach" if int(item["step"]) == 1
+                else "follow_up_automation"
+            )
+            sequence_policy_blocked = (
+                item["kind"] == "sequence"
+                and item.get("approved_by") == "autopilot"
+                and not await automation_allowed(self.state, sequence_policy)
+            )
+            if (not await automation_allowed(self.state, "outbound_email_sending")
+                    or sequence_policy_blocked):
+                await self.state.update_outbox_item(
+                    item["id"], expected_status="sending", status="approved",
+                    error="waiting: operator automation control changed",
+                )
+                continue
+            rate_now = _utcnow()
+            rate = await self.state.outbox_send_rate(
+                rate_now, exclude_item_id=item["id"])
+            hourly_cap = getattr(self.config.channels.email, "max_hourly_sends", 60)
+            if rate["hour_count"] >= hourly_cap:
+                logger.info(f"Sender: hourly send cap reached ({rate['hour_count']}/{hourly_cap}).")
+                await self.state.update_outbox_item(
+                    item["id"], status="approved",
+                    error=f"waiting: hourly send cap reached ({hourly_cap})")
+                break
+            minimum_gap = getattr(
+                self.config.channels.email, "min_send_interval_minutes", 0)
+            last_sent = rate["last_sent_at"]
+            if minimum_gap and last_sent:
+                last_sent_at = datetime.fromisoformat(last_sent)
+                if last_sent_at.tzinfo is not None:
+                    last_sent_at = last_sent_at.astimezone(UTC).replace(tzinfo=None)
+                if rate_now < last_sent_at + timedelta(minutes=minimum_gap):
+                    logger.info("Sender: waiting for the configured minimum send interval.")
+                    await self.state.update_outbox_item(
+                        item["id"], status="approved",
+                        error="waiting: minimum send interval has not elapsed")
+                    break
             extra = {"headers": headers} if headers else {}
+            if provider.name == "smtp" and item["kind"] == "reply":
+                from sellbird.integrations.smtp_mail import reply_references
+
+                inbound_id = str(item.get("campaign_id") or "").removeprefix("inbox:")
+                inbound = await self.state.get_inbox_message(inbound_id) if inbound_id else None
+                extra["references"] = reply_references(inbound or {})
+            from sellbird import outreach
+            strict_outreach = outreach.enabled(self.config)
+            human_reply = outreach.human_reviewed_reply(item)
+            if strict_outreach:
+                from zoneinfo import ZoneInfo
+                day = datetime.now(ZoneInfo(operator_timezone(self.config))).date().isoformat()
+                if reviewed:
+                    reserved = await reviewed_sending.reserve(
+                        self.state, self.config, item, prospect)
+                elif human_reply:
+                    reserved = True
+                else:
+                    reserved = await self.state.reserve_outreach_send(
+                        item, prospect.company_id, day, min(5, max_daily))
+                if not reserved:
+                    await self.state.update_outbox_item(
+                        item["id"], status="approved" if reviewed else "failed",
+                        error="strict outreach: paused, daily attempts exhausted or duplicate company")
+                    continue
+                extra["outreach_permit"] = outreach.SendPermit(
+                    self.state, item["id"], prospect.id)
             try:
+                sequence_policy_blocked = (
+                    item["kind"] == "sequence"
+                    and item.get("approved_by") == "autopilot"
+                    and not await automation_allowed(self.state, sequence_policy)
+                )
+                if (not await automation_allowed(self.state, "outbound_email_sending")
+                        or sequence_policy_blocked):
+                    await self.state.update_outbox_item(
+                        item["id"], expected_status="sending", status="approved",
+                        error="waiting: operator automation control changed",
+                    )
+                    continue
+                if item.get("kind") == "reply" and item.get("approved_by") == "autopilot":
+                    still_allowed, inbound_id = await _autopilot_reply_still_allowed(
+                        self.state, self.config, item)
+                    if not still_allowed:
+                        await self.state.hold_automatic_inbox_reply(
+                            item["id"], "conversation or reply policy changed before delivery")
+                        if item.get("conversation_id"):
+                            await self.state.set_conversation_automation_state(
+                                item["conversation_id"], "awaiting_operator",
+                                message_id=inbound_id, actor="sender",
+                                reason="automatic reply failed final delivery recheck",
+                                expected_states={"processing", "auto_reply_pending"},
+                            )
+                        await self.state.log_action(
+                            "claude_auto_reply_held", "sender",
+                            {"outbox_id": item["id"], "reason": "final_delivery_recheck"},
+                        )
+                        continue
                 result = await provider.send_email(
                     item["to_email"], item["subject"], body,
                     thread_ref=item.get("thread_ref", ""),
                     in_reply_to=item.get("in_reply_to", ""),
                     **extra,
                 )
-            except Exception as e:
+            except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+                if strict_outreach:
+                    await self.state.finish_outreach_send(item["id"], "uncertain", type(e).__name__)
                 # It may have gone out before the error: never retry it.
                 await self.state.update_outbox_item(
                     item["id"], status="failed",
                     error=f"{MAYBE_SENT_PREFIX}send error: {e}"[:300],
                 )
+                await self._record_claim_delivery(
+                    item, body, decision="provider_outcome_uncertain",
+                    confirmation={
+                        "provider": provider.name, "status": "unknown",
+                        "error_type": type(e).__name__,
+                    },
+                )
                 logger.warning(f"Sender: send to {item['to_email']} raised: {e}")
                 continue
+            if strict_outreach:
+                await self.state.finish_outreach_send(
+                    item["id"], "sent" if result.ok else "uncertain" if result.uncertain else "failed",
+                    result.error)
             if not result.ok and result.error.startswith("signature:"):
                 # The logo broke after this drain checked it, and the provider
                 # refused before sending: this email waits, like the others.
                 await self.state.update_outbox_item(item["id"], status="approved")
+                await self._record_claim_delivery(
+                    item, body, decision="provider_refused_before_send",
+                    confirmation={
+                        "provider": provider.name, "status": "refused",
+                        "error_type": "signature",
+                    },
+                )
                 await self.state.note_sends_held(SIGNATURE_HOLD_PREFIX + result.error[10:].strip())
                 logger.warning(f"Sender: {result.error} — outbox is holding.")
                 break
@@ -1202,6 +1674,19 @@ class Sender:
                 prefix = MAYBE_SENT_PREFIX if getattr(result, "uncertain", False) else ""
                 await self.state.update_outbox_item(
                     item["id"], status="failed", error=f"{prefix}{result.error}"[:300]
+                )
+                await self._record_claim_delivery(
+                    item, body,
+                    decision=(
+                        "provider_outcome_uncertain" if getattr(result, "uncertain", False)
+                        else "provider_rejected"
+                    ),
+                    confirmation={
+                        "provider": provider.name,
+                        "status": "unknown" if getattr(result, "uncertain", False) else "rejected",
+                        "message_id": str(getattr(result, "message_id", "") or ""),
+                        "error_type": str(result.error or "").split(":", 1)[0][:80],
+                    },
                 )
                 continue
 
@@ -1216,13 +1701,21 @@ class Sender:
                 note_inbox = {"mailbox_id": inbox.id, "provider": provider.name}
             else:
                 note_inbox = {}
-            now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            now_iso = datetime.now(UTC).replace(tzinfo=None).isoformat()
             # A note that the check moved it back no longer applies.
             note = {"error": ""} if (item.get("error") or "").startswith(MOVED_BACK_PREFIXES) else {}
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body,
                 message_id=result.message_id, thread_ref=result.thread_ref, **note,
-                **note_inbox,
+                references_header=str(extra.get("references") or ""), **note_inbox,
+            )
+            await self._record_claim_delivery(
+                item, body, decision="provider_confirmed_sent",
+                confirmation={
+                    "provider": provider.name, "status": "accepted",
+                    "message_id": result.message_id,
+                    "thread_ref": result.thread_ref,
+                },
             )
             if prospect.status in ("new", "queued"):
                 await self.state.update_prospect_status(prospect.id, "contacted")
@@ -1234,21 +1727,34 @@ class Sender:
                     if convo:
                         from sellbird.models.conversation import Message
                         convo.thread.append(
-                            Message(sender="sellbird", content=item["body"])
+                            Message(
+                                sender=(
+                                    item["approved_by"]
+                                    if item.get("kind") == "reply"
+                                    and item.get("approved_by") not in ("", "autopilot", "earlier")
+                                    else "sellbird"
+                                ),
+                                content=item["body"],
+                            )
                         )
                         await self.state.update_conversation(
-                            convo.id, thread_json=convo.thread_json()
+                            convo.id, thread_json=convo.thread_json(), status="open"
                         )
-                except Exception as e:
+                except (sqlite3.Error, OSError) as e:
                     logger.debug(f"Sender: convo append failed: {e}")
             details = {
+                "outbox_id": item["id"],
                 "to": item["to_email"], "step": item["step"],
                 "kind": item["kind"], "provider": provider.name,
+                "smtp_code": getattr(result, "smtp_code", None),
+                "smtp_attempts": getattr(result, "smtp_attempts", 0),
             }
             if inbox is not None:
                 details["from"] = inbox.address
             if receipt_id:
                 details["precleared_receipt"] = receipt_id
+            if item["kind"] == "reply" and item.get("approved_by"):
+                details["approved_by"] = item["approved_by"]
             await self.state.log_action(
                 action_type="email_sent",
                 agent="sender",

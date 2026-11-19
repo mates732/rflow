@@ -12,7 +12,7 @@ import csv
 import io
 
 from sellbird.config import ComplianceConfig, live_do_not_contact
-from sellbird.fit import company_fit, current_roles
+from sellbird.fit import company_fit, company_fit_explanation, current_roles
 from sellbird.gate import do_not_contact_match
 
 COLUMNS = [
@@ -106,21 +106,32 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
     if not companies:
         return []
     prospects = await query_db(
-        "SELECT company_id, first_name, last_name, title, email, email_status, status "
+        "SELECT id, company_id, first_name, last_name, title, email, email_status, status "
         "FROM prospects WHERE 1=1" + one.format(col="company_id"), args)
     outbox = await query_db(
-        "SELECT p.company_id, o.status, o.send_at FROM outbox o JOIN prospects p ON p.id = o.prospect_id "
+        "SELECT o.id, p.company_id, o.status, o.send_at FROM outbox o "
+        "JOIN prospects p ON p.id = o.prospect_id "
         "WHERE 1=1" + one.format(col="p.company_id"), args)
     observations = await query_db(
-        "SELECT company_id, signal_code, value_text, value_num, observed_at FROM observations "
+        "SELECT id, company_id, signal_code, value_text, value_num, observed_at, evidence_url "
+        "FROM observations "
         "WHERE signal_code IN "
         "('DECISION_MAKER_TITLE', 'CONTACT_FORM_URL', 'HIRING_ROLE')" + one.format(col="company_id"), args)
+    profile_facts = await query_db(
+        """SELECT f.*,cp.current_version,c.domain AS company_domain
+           FROM company_profile_facts f
+           JOIN company_profiles cp ON cp.company_id=f.company_id
+           JOIN companies c ON c.id=f.company_id
+           WHERE 1=1""" + one.format(col="f.company_id"), args)
     by_p: dict[str, list] = {}
     by_o: dict[str, list] = {}
     by_obs: dict[str, list] = {}
+    by_facts: dict[str, list] = {}
     for rows, by in ((prospects, by_p), (outbox, by_o), (observations, by_obs)):
         for r in rows:
             by.setdefault(r["company_id"], []).append(r)
+    for row in profile_facts:
+        by_facts.setdefault(row["company_id"], []).append(row)
 
     dnc = _do_not_contact(config)
     channels = getattr(config, "channels", None)
@@ -130,6 +141,22 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
         cid = c["id"]
         ps, obs = by_p.get(cid, []), by_obs.get(cid, [])
         fit, reasons = company_fit(c, ps, obs, config, dnc)
+        facts = by_facts.get(cid, [])
+        if facts:
+            from sellbird.evidence import build_evidence_package
+
+            package = build_evidence_package(
+                facts, company_id=cid,
+                company_domain=str(facts[0].get("company_domain") or c.get("domain") or ""),
+                current_version=int(facts[0].get("current_version") or 0),
+            )
+            verified_facts = package["verified_facts"]
+        else:
+            verified_facts = []
+        fit_explanation = company_fit_explanation(
+            c, ps, obs, by_o.get(cid, []), config,
+            verified_facts=verified_facts, dnc=dnc,
+        )
         status, why = company_status(c, ps, by_o.get(cid, []), obs, dnc, send_to_risky)
         sector, area = c.get("industry") or "", c.get("location") or ""
         found = f"Found via {c['source']}" if c.get("source") else ""
@@ -137,6 +164,7 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
             # id and fit_reasons are for the dashboard; the CSV leaves them out.
             "id": cid,
             "fit_reasons": reasons,
+            "fit_explanation": fit_explanation,
             "company": c.get("name") or c.get("domain") or "",
             "website": c.get("website") or (f"https://{c['domain']}" if c.get("domain") else ""),
             "sector": sector,
@@ -154,7 +182,16 @@ async def build_register(query_db, config, company_id: str | None = None) -> lis
             "found_via": c.get("source_url") or "",
             "first_found": (c.get("created_at") or "")[:10],
         })
-    rows.sort(key=lambda r: r["fit"], reverse=True)
+    priority_rank = {
+        "engaged": 4, "qualified": 3, "evidence_available": 2,
+        "insufficient_evidence": 1, "excluded": 0,
+    }
+    rows.sort(
+        key=lambda row: (
+            priority_rank[row["fit_explanation"]["priority"]], row["fit"],
+        ),
+        reverse=True,
+    )
     return rows
 
 
@@ -165,7 +202,7 @@ def _do_not_contact(config) -> list[str]:
     if isinstance(compliance, ComplianceConfig):
         try:
             return list(live_do_not_contact(config) or [])
-        except Exception:
+        except (ValueError, TypeError, OSError):
             pass
     return list(getattr(compliance, "do_not_contact", None) or [])
 

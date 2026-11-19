@@ -13,7 +13,6 @@ import pytest
 
 import sellbird.config as config_mod
 import sellbird.home as home_mod
-import sellbird.main as main_mod
 from sellbird import paths
 from sellbird.home import bundled_defaults, seed_home
 from sellbird.paths import resolve_home, user_home_default
@@ -196,7 +195,7 @@ def test_seed_never_writes_through_a_dangling_symlink(tmp_path):
 
 
 def test_cli_seeding_error_is_one_stderr_line_and_the_command_runs(capsys, tmp_path, monkeypatch):
-    import sellbird.cli as cli
+    from sellbird import cli
 
     def broken(home, source):
         raise PermissionError(13, "Permission denied", str(home / "data"))
@@ -220,7 +219,7 @@ def test_cli_seeding_error_is_one_stderr_line_and_the_command_runs(capsys, tmp_p
 
 
 def test_cli_seeding_prints_nothing(capsys, tmp_path, monkeypatch):
-    import sellbird.cli as cli
+    from sellbird import cli
 
     source = _source(tmp_path / "share")
     home = tmp_path / "home"
@@ -301,33 +300,6 @@ def test_docker_app_finds_its_mounted_config(tmp_path, monkeypatch):
     assert Path(config_mod._find_config_file()) == (app / "sellbird.yaml").resolve()
 
 
-# ── the setup check reads the home's config, never the working directory's ──
-
-def test_trained_home_with_env_needs_no_setup(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / "sellbird.yaml").write_text(TRAINED, encoding="utf-8")
-    (home / ".env").write_text("X=1\n", encoding="utf-8")
-    _cwd_with_config(tmp_path, monkeypatch)            # untrained config in cwd
-    monkeypatch.setenv("SELLBIRD_HOME", str(home))
-    monkeypatch.setattr(config_mod, "PROJECT_ROOT", home)
-    monkeypatch.setattr(paths, "PROJECT_ROOT", home)
-    assert main_mod._needs_setup() is False
-
-
-def test_untrained_or_missing_home_config_needs_setup(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / ".env").write_text("X=1\n", encoding="utf-8")
-    _cwd_with_config(tmp_path, monkeypatch)
-    monkeypatch.setenv("SELLBIRD_HOME", str(home))
-    monkeypatch.setattr(config_mod, "PROJECT_ROOT", home)
-    monkeypatch.setattr(paths, "PROJECT_ROOT", home)
-    assert main_mod._needs_setup() is True
-    (home / "sellbird.yaml").write_text(UNTRAINED, encoding="utf-8")
-    assert main_mod._needs_setup() is True
-
-
 # ── an installed app skips the checkout-only steps ──
 
 class _Done:
@@ -337,7 +309,7 @@ class _Done:
 def test_install_outside_a_checkout_skips_pip(tmp_path, monkeypatch, capsys):
     import argparse
 
-    import sellbird.cli as cli
+    from sellbird import cli
 
     calls = []
     monkeypatch.setattr(paths, "PACKAGE_ROOT", tmp_path / "site-packages")
@@ -351,7 +323,7 @@ def test_install_outside_a_checkout_skips_pip(tmp_path, monkeypatch, capsys):
 def test_install_in_a_checkout_still_runs_pip_there(tmp_path, monkeypatch):
     import argparse
 
-    import sellbird.cli as cli
+    from sellbird import cli
 
     checkout = _make_checkout(tmp_path / "repo")
     calls = []

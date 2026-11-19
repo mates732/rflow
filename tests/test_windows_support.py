@@ -25,6 +25,13 @@ def _text_io_without_encoding(tree):
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
         if name not in ("open", "read_text", "write_text"):
             continue
+        if (
+            name == "open"
+            and isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "pool"
+        ):
+            continue
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and \
                 func.value.id in ("os", "webbrowser", "aiosqlite", "sqlite3"):
             continue
@@ -50,12 +57,13 @@ def test_every_text_file_is_read_and_written_as_utf8():
 
 
 def test_config_and_prompts_with_non_ascii_text_load(tmp_path, monkeypatch):
-    from sellbird.brain import Brain
-    import sellbird.brain as brain_mod
-    from sellbird.config import load_config
-
     import yaml
-    data = yaml.safe_load((SELLBIRD.parent / "sellbird.yaml").read_text(encoding="utf-8"))
+
+    import sellbird.brain as brain_mod
+    from sellbird.brain import Brain
+    from sellbird.config import load_config
+    fixture = Path(__file__).parent / "fixtures" / "sellbird.yaml"
+    data = yaml.safe_load(fixture.read_text(encoding="utf-8"))
     data["persona"]["company"] = "Acme — Studio ★"
     config = tmp_path / "sellbird.yaml"
     config.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
@@ -183,8 +191,10 @@ def test_files_saved_in_the_old_windows_code_page_still_load(tmp_path, caplog):
 
 def test_a_cp1252_config_loads(tmp_path):
     import yaml
+
     from sellbird.config import load_config
-    data = yaml.safe_load((SELLBIRD.parent / "sellbird.yaml").read_text(encoding="utf-8"))
+    fixture = Path(__file__).parent / "fixtures" / "sellbird.yaml"
+    data = yaml.safe_load(fixture.read_text(encoding="utf-8"))
     data["persona"]["company"] = "Caf\u00e9 \u2014 Studio"
     config = tmp_path / "sellbird.yaml"
     config.write_bytes(yaml.safe_dump(data, allow_unicode=True).encode("cp1252"))

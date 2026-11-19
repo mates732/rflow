@@ -92,7 +92,10 @@ async def call_tool(h, arguments: dict, env: dict | None = None) -> dict:
     env = env if env is not None else os.environ
     try:
         if h.mcp_url:
-            from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+            from mcp.client.streamable_http import (
+                create_mcp_http_client,
+                streamable_http_client,
+            )
             headers = {}
             token = (env.get(h.token_env) or "").strip() if h.token_env else ""
             if h.token_env and not token:
@@ -113,7 +116,7 @@ async def call_tool(h, arguments: dict, env: dict | None = None) -> dict:
                     await session.initialize()
                     result = await session.call_tool(h.tool, arguments,
                                                      read_timeout_seconds=CALL_TIMEOUT)
-    except Exception as e:  # any transport or server failure
+    except (ValueError, TypeError, OSError) as e:  # any transport or server failure
         logger.warning(f"Handoff: calling {h.tool} failed: {e}")
         return {"ok": False, "error": f"couldn't reach the handoff server ({type(e).__name__})"}
     text = _result_text(result)

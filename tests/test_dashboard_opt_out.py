@@ -8,8 +8,8 @@ import asyncio
 import json
 import sqlite3
 
-from tests.test_dashboard_signals import client  # noqa: F401  (fixture)
 from sellbird.state import StateManager
+from tests.test_dashboard_signals import client  # noqa: F401
 
 
 def _sql(db, query, params=()):
@@ -99,12 +99,27 @@ def test_undo_refuses_someone_who_is_not_opted_out(client):
     assert client.post("/api/prospects/nobody/opt-out/undo", json={"confirm": True}).status_code == 404
 
 
+def test_undo_cannot_deactivate_an_active_opt_out_suppression(client):
+    _seed(client.db_path)
+    asyncio.run(StateManager(client.db_path).add_suppression(
+        "address", "i@x.test", "opted_out", "reply",
+    ))
+    response = client.post("/api/prospects/p1/opt-out/undo", json={"confirm": True})
+    assert response.status_code == 409
+    assert _sql(client.db_path, "SELECT status FROM prospects WHERE id='p1'")[0][0] == "opted_out"
+    assert _sql(
+        client.db_path,
+        "SELECT active FROM suppressions WHERE kind='address' AND value='i@x.test'",
+    )[0][0] == 1
+
+
 def _render_panel(prospect, data, armed=False):
     """Run app.js's optOutPanel under node with the real escaping helpers."""
     import re
     import shutil
     import subprocess
     from pathlib import Path
+
     import pytest
 
     node = shutil.which("node")
@@ -114,7 +129,7 @@ def _render_panel(prospect, data, armed=False):
     parts = []
     for pattern in (r"^function escHtml\(.*?^}\n", r"^function own\(.*?^}\n",
                     r"^const OPT_OUT_RULES = \{.*?^\};\n", r"^function optOutPanel\(.*?^}\n"):
-        match = re.search(pattern, source, re.S | re.M)
+        match = re.search(pattern, source, re.DOTALL | re.MULTILINE)
         assert match, pattern
         parts.append(match.group(0))
     script = ("const relTime = d => 'WHEN';\nconst statusMeta = s => ({label: s.charAt(0).toUpperCase() + s.slice(1)});\n" + "\n".join(parts) +

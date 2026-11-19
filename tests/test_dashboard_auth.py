@@ -1,14 +1,14 @@
 """Who may use the dashboard API (sellbird/dashboard_auth.py).
 
 Everything here runs against throwaway paths: the token, .env, database and
-PID/log files are all redirected into tmp_path, and starting Sellbird is
-stubbed. Covers: every route needs the token (enumerated, so a new route
+dashboard token are all redirected into tmp_path. Covers: every dashboard route needs the token (enumerated, so a new route
 can't slip through), the public shell carries no data, Host/Origin/fetch
 metadata checks, cross-site "simple" requests, token storage, .env
 persistence, loopback-only binding, a real server started as the CLI does,
 and the browser-side token handling under node.
 """
 
+import asyncio
 import errno
 import json
 import os
@@ -38,22 +38,12 @@ CROSS_SITE = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site",
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """Every path the dashboard writes, redirected; Popen stubbed."""
+    """Every writable dashboard path is redirected into the test directory."""
     (tmp_path / "data").mkdir()
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(dash, "DB_PATH", tmp_path / "data" / "sellbird.db")
-    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "sellbird.pid")
-    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "sellbird.log")
     dash.token_store.configure(tmp_path / "data" / "dashboard-token")
-    spawned = []
-
-    class NoPopen:
-        def __init__(self, *a, **k):
-            spawned.append(a)
-            raise AssertionError("Sellbird must not be started by this request")
-
-    monkeypatch.setattr(dash.subprocess, "Popen", NoPopen)
-    return {"dir": tmp_path, "spawned": spawned, "token": dash.token_store.get()}
+    return {"dir": tmp_path, "token": dash.token_store.get()}
 
 
 @pytest.fixture
@@ -75,7 +65,9 @@ def _protected_requests():
     for route in dash.app.routes:
         if not isinstance(route, Route):
             continue
-        if route.path in ("/", "/static/{path:path}", "/api/instance"):  # public by design
+        if route.path in (
+            "/", "/static/{path:path}", "/api/instance", "/healthz",
+        ):  # public shell
             continue
         path = re.sub(r"\{[^}]+\}", "x", route.path)
         for method in sorted(route.methods - {"HEAD"}):
@@ -101,7 +93,6 @@ def test_every_route_refuses_requests_without_the_token(anon, env, method, path)
     assert r.status_code == 401, (method, path, r.status_code)
     assert r.headers["www-authenticate"].startswith("Bearer")
     assert "access-control-allow-origin" not in r.headers
-    assert not env["spawned"]
     assert not dash.ENV_FILE.exists()
 
 
@@ -111,7 +102,7 @@ def test_cross_site_requests_are_refused_even_with_the_token(env, method, path):
         r = c.request(method, path, headers={**CROSS_SITE,
                                              "Authorization": f"Bearer {env['token']}"})
     assert r.status_code == 403, (method, path)
-    assert not env["spawned"] and not dash.ENV_FILE.exists()
+    assert not dash.ENV_FILE.exists()
 
 
 def test_token_in_query_or_cookie_is_ignored(anon, env):
@@ -178,6 +169,19 @@ def test_shell_has_no_token_bearing_links(anon):
 def test_only_get_and_head_of_the_shell_are_public(anon):
     assert anon.post("/").status_code == 401
     assert anon.post("/static/app.js").status_code == 401
+    assert anon.post("/healthz").status_code == 401
+
+
+def test_health_check_reports_only_database_readiness_without_a_token(anon, env):
+    from sellbird.state import StateManager
+
+    unavailable = anon.get("/healthz")
+    assert unavailable.status_code == 503
+    assert unavailable.json() == {"status": "unavailable", "database": "unavailable"}
+    asyncio.run(StateManager(str(dash.DB_PATH)).init_db())
+    ready = anon.get("/healthz")
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ok", "database": "ok"}
 
 
 # ── Host: loopback names only, checked before the token ──
@@ -316,7 +320,7 @@ def test_cross_site_simple_requests_change_nothing(env, content_type):
             # Older browsers send no fetch metadata: the missing token still stops it.
             r = c.post(path, content=body, headers={"Content-Type": content_type})
             assert r.status_code == 401
-    assert not dash.ENV_FILE.exists() and not env["spawned"]
+    assert not dash.ENV_FILE.exists()
 
 
 @pytest.mark.parametrize("content_type", [
@@ -477,7 +481,7 @@ def test_concurrent_creation_yields_one_token(tmp_path, round_number):
         barrier.wait()
         try:
             results.append(auth.load_or_create_token(path))
-        except Exception as e:  # pragma: no cover - reported below
+        except (ValueError, TypeError, OSError) as e:  # pragma: no cover - reported below
             errors.append(e)
 
     threads = [threading.Thread(target=go) for _ in range(8)]
@@ -697,8 +701,9 @@ def test_startup_fails_closed_without_a_usable_token(env, monkeypatch):
 
 
 def test_cli_dashboard_refuses_and_prints_links(env, monkeypatch, capsys):
-    import sellbird.cli as cli
     import uvicorn
+
+    from sellbird import cli
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
     args = type("A", (), {"host": "0.0.0.0", "port": 5555, "url": False})()
     with pytest.raises(SystemExit) as e:
@@ -708,6 +713,30 @@ def test_cli_dashboard_refuses_and_prints_links(env, monkeypatch, capsys):
     args = type("A", (), {"host": "127.0.0.1", "port": 5555, "url": True})()
     cli.cmd_dashboard(args)
     assert capsys.readouterr().out.strip() == f"http://127.0.0.1:5555/#token={env['token']}"
+
+
+def test_production_dashboard_suppresses_unlock_link_in_service_output(
+    env, monkeypatch, capsys,
+):
+    import uvicorn
+
+    from sellbird import cli
+
+    calls = []
+    monkeypatch.setenv("SELLBIRD_ENV", "production")
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    args = type("A", (), {"host": "127.0.0.1", "port": 5599, "url": False})()
+    cli.cmd_dashboard(args)
+    output = capsys.readouterr().out
+    assert env["token"] not in output and "#token=" not in output
+    assert "unlock link is suppressed" in output
+    assert calls[0]["host"] == "127.0.0.1"
+
+    args.url = True
+    cli.cmd_dashboard(args)
+    assert capsys.readouterr().out.strip() == (
+        f"http://127.0.0.1:5599/#token={env['token']}"
+    )
 
 
 def _free_port():
@@ -725,8 +754,6 @@ import sellbird.dashboard as dash
 work = Path(sys.argv[1])
 dash.ENV_FILE = work / ".env"
 dash.DB_PATH = work / "data" / "sellbird.db"
-dash.PID_FILE = work / "data" / "sellbird.pid"
-dash.LOG_FILE = work / "data" / "sellbird.log"
 dash.token_store.configure(work / "data" / "dashboard-token")
 from sellbird.cli import main
 sys.argv = ["sellbird", "dashboard", "--port", sys.argv[2]]
@@ -854,7 +881,7 @@ def test_collected_links_cannot_run_script_in_the_dashboard():
     if not node:
         pytest.skip("node is not installed")
     src = (WEB / "app.js").read_text(encoding="utf-8")
-    funcs = "".join(re.search(rf"^function {n}\(.*?^}}\n", src, re.S | re.M).group(0)
+    funcs = "".join(re.search(rf"^function {n}\(.*?^}}\n", src, re.DOTALL | re.MULTILINE).group(0)
                     for n in ("escHtml", "safeHref"))
     urls = ["https://ok.example/a?b=1&c=2", "javascript:alert(1)", " JaVaScRiPt:x",
             "data:text/html,x", "//evil.example", "vbscript:x"]

@@ -1,0 +1,20 @@
+{
+  "_template_only": "Replace placeholders only in a private evidence file after human review; never load or submit this template.",
+  "email": "<exact-authorized-address>",
+  "company_id": "<existing-company-id>",
+  "sender_legal_name": "<reviewed-legal-sender-name>",
+  "purpose": "<exact-reviewed-purpose>",
+  "basis": "<prior_consent-or-existing_customer>",
+  "contact_type": "<business-or-personal>",
+  "evidence_ref": "<private-reference-to-original-evidence>",
+  "reviewed_by": "<operator-reviewer>",
+  "granted_at": "<ISO-8601-timestamp-with-timezone>",
+  "expires_at": "<ISO-8601-timestamp-with-timezone>",
+  "prior_informed_consent": false,
+  "obtained_during_sale": false,
+  "own_similar_service": false,
+  "opt_out_at_collection": false,
+  "gdpr_basis_documented": false,
+  "transparency_documented": false,
+  "revoked": false
+}

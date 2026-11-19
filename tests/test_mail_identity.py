@@ -22,6 +22,7 @@ from sellbird.integrations.mail_provider import (
     missing_token_text,
     save_if_signed_in_as,
 )
+from sellbird.state import _message_id_tokens
 
 
 def _config(name="Dana", address="dana@example.com"):
@@ -54,6 +55,13 @@ def test_missing_token_text_names_the_right_fix():
     why = _Tokens()
     why.missing_reason = lambda: "the vault is locked"
     assert missing_token_text(why, "x") == "the vault is locked"
+
+
+def test_malformed_message_id_brackets_are_not_repaired_into_matchable_ids():
+    assert _message_id_tokens("<broken@example.test", "<valid@example.test>") == [
+        "<valid@example.test>"
+    ]
+    assert _message_id_tokens("prefix<broken@example.test>suffix") == []
 
 
 # ── signing in as the right account ──
@@ -151,6 +159,9 @@ async def test_smtp_sends_as_the_identity_through_its_own_server(monkeypatch):
     result = await provider.send_email("lee@example.net", "Hello", "Hi.")
     assert isinstance(result, SendResult) and result.ok
     assert seen["msg"]["From"] == "Sam <sales@example.org>"
+    assert seen["msg"]["Reply-To"] == "sales@example.org"
+    assert "Return-Path" not in seen["msg"]
+    assert seen["kw"]["sender"] == "sales@example.org"
     assert seen["kw"]["hostname"] == "smtp.example.org" and seen["kw"]["use_tls"] is True
 
 
@@ -201,8 +212,10 @@ async def test_a_send_that_may_have_gone_out_is_marked_so(tmp_path, uncertain):
     pid = await seed_prospect(state, email="recipient@example.invalid")
     iid = await state.add_outbox_item(
         prospect_id=pid, to_email="recipient@example.invalid", subject="Synthetic",
-        body="Hello, would this help your team?", send_at=_now_iso(), status="approved")
+        body="Hello, would this help your team?", send_at=_now_iso(),
+        status="pending_review")
+    assert iid and await state.approve_outbox(iid) == 1
     await make_sender(state, Provider())._drain_due()
     item = await state.get_outbox_item(iid)
-    assert item["status"] == "failed"
+    assert item["status"] == ("unknown_delivery" if uncertain else "failed")
     assert item["error"].startswith(MAYBE_SENT_PREFIX) is uncertain

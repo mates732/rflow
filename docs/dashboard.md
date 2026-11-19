@@ -23,8 +23,9 @@ The sidebar is grouped by what you're doing: **Work** (what needs you), **Pipeli
 
 **Work**
 - **Today** — four headline figures with 14-day trends (contacts found, emails sent, conversations, waiting on you), then everything that needs a decision, contacts by stage, collector runs and what the pipeline is doing right now. Setup shows here until it's finished, then disappears.
+- **Inbox** — synced native-mail messages, unread filtering, search, Inbox/Sent/Archived/Needs Attention folders, conversation history and manual replies queued to the Outbox. Inbox synchronization never sends mail; deterministic opt-out and bounce handling runs before Claude.
 - **Outbox** — the decisions desk. Each email sits next to what Sellbird knew when it wrote it: the company, how the address was found and verified, and the signals the email draws on. `J`/`K` to move, `A` approve, `E` edit, `R` reject.
-- **Conversations** — every reply in the context of the emails that led to it. Threads Sellbird handed to you (a contract request, a reply it had no safe answer for) come first, with **Hand back to Sellbird**, **Close** and **Reopen**.
+- **Conversations** — every reply in the context of the emails that led to it. Threads that need a human decision come first; take over an open thread to pause automation, then explicitly **Resume automation** or close it.
 
 **Pipeline**
 - **Signals** — the confirmation gate and the cohort builder
@@ -33,7 +34,10 @@ The sidebar is grouped by what you're doing: **Work** (what needs you), **Pipeli
 - **Campaigns** — each sequence Sellbird wrote, who it's going to, and per-campaign feedback for the writer
 
 **System**
+- **Claude & Knowledge** — separate, off-by-default Claude analysis and auto-reply switches, category rules, tone, language and daily cap; saved knowledge must be approved before Claude can use it.
 - **Activity**, **Usage**, **Controls**, **Settings**, **Help**. Usage shows Claude or Codex quota gauges and per-agent token counts, with no dollar figures: you're on a subscription and aren't billed per token, so showing costs would be made up.
+
+See [Inbox and Claude email operations](email-operations.md) for provider support, safety behavior and current limitations.
 
 | Outbox | Conversations |
 |---|---|

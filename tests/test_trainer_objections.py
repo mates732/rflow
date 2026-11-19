@@ -1,10 +1,8 @@
 
-from types import SimpleNamespace
 
 import pytest
 
 from sellbird.trainer import Trainer
-
 
 VALID = {
     "Too expensive": "Let's compare the return on investment. What budget are you working with?",

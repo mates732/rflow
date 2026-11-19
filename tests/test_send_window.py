@@ -13,7 +13,7 @@ import json
 import os
 import random
 import tempfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import aiosqlite
@@ -29,8 +29,15 @@ from sellbird.integrations.precleared import SETTINGS_PREFIX, PreclearedClient
 from sellbird.models.company import Company
 from sellbird.models.prospect import Prospect
 from sellbird.send_window import (
-    START_SPREAD, country_for, icp_country, in_window, next_send_time, recipient_country,
-    recipient_zone, zone_country, zone_for,
+    START_SPREAD,
+    country_for,
+    icp_country,
+    in_window,
+    next_send_time,
+    recipient_country,
+    recipient_zone,
+    zone_country,
+    zone_for,
 )
 from sellbird.state import MIGRATIONS, StateManager
 from tests.test_outbox_native import FakeProvider, make_sender, seed_campaign
@@ -60,6 +67,9 @@ async def state():
     with tempfile.TemporaryDirectory() as tmpdir:
         sm = StateManager(os.path.join(tmpdir, "test.db"))
         await sm.init_db()
+        from sellbird.operator_center import set_automation
+
+        await set_automation(sm, "initial_cold_outreach", True)
         yield sm
 
 
@@ -86,11 +96,14 @@ async def seed_at(state, location: str, email: str, status="queued") -> str:
 
 
 async def approved(state, pid, to, kind="sequence", step=1, campaign="c1"):
-    past = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)).isoformat()
-    return await state.add_outbox_item(
+    past = (datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)).isoformat()
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email=to, subject="hello there",
-        body="A short, plain note. Question?", send_at=past, status="approved",
+        body="A short, plain note. Question?", send_at=past, status="pending_review",
         campaign_id=campaign if kind == "sequence" else "", step=step, kind=kind)
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 async def outbox_row(state, item_id):
@@ -454,6 +467,9 @@ def test_which_configs_send_through_quiet_hours():
 
 @pytest.mark.asyncio
 async def test_staged_emails_land_in_each_recipients_office_hours(state, monkeypatch):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     ny = await seed_at(state, "New York, NY", "jane@ny-acme.com", status="new")
     oslo = await seed_at(state, "Oslo, Norway", "kari@oslo-acme.no", status="new")
     campaign = await seed_campaign(state, [ny, oslo])  # step 2 waits 3 days
@@ -498,6 +514,9 @@ async def test_one_zone_for_everyone_without_recipient_timezone(state, monkeypat
 
 @pytest.mark.asyncio
 async def test_without_a_window_staging_is_unchanged(state, monkeypatch):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_at(state, "New York, NY", "jane@ny-acme.com", status="new")
     campaign = await seed_campaign(state, [pid])
     pin_now(monkeypatch, WED_0200)
@@ -530,6 +549,9 @@ async def test_due_cold_email_waits_for_its_window_and_replies_go(state, monkeyp
 
 @pytest.mark.asyncio
 async def test_follow_up_ready_time_moves_into_the_window(state, monkeypatch):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_at(state, "New York, NY", "jane@ny-acme.com", status="contacted")
     campaign = await seed_campaign(state, [pid])  # step 2: 3 days after step 1
     first = await approved(state, pid, "jane@ny-acme.com", step=1, campaign=campaign.id)
@@ -914,7 +936,7 @@ async def test_a_zone_that_cannot_be_worked_out_doesnt_stop_the_drain(state, mon
 async def test_quiet_hours_send_cold_email_queued_behind_many_replies(state, monkeypatch):
     tokyo = await seed_at(state, "Tokyo, Japan", "aiko@tokyo.example")
     cold = await approved(state, tokyo, "aiko@tokyo.example")
-    earlier = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)).isoformat()
+    earlier = (datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)).isoformat()
     for n in range(30):
         pid = await seed_at(state, "New York, NY", f"r{n}@replies{n}.example", status="replied")
         item = await approved(state, pid, f"r{n}@replies{n}.example", kind="reply")
@@ -965,7 +987,7 @@ async def test_precleared_main_zone_is_used_on_every_check(state, monkeypatch):
 
 
 def _utc_now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 # ── Storage ──

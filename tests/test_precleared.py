@@ -6,7 +6,7 @@ checked. No network: every Precleared call goes to an httpx.MockTransport."""
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import aiosqlite
@@ -16,7 +16,11 @@ import pytest_asyncio
 from pydantic import ValidationError
 
 from sellbird.config import PRECLEARED_SENDER_COUNTRIES, PreclearedConfig
-from sellbird.integrations.precleared import SENDER_COUNTRIES, SETTINGS_PREFIX, PreclearedClient
+from sellbird.integrations.precleared import (
+    SENDER_COUNTRIES,
+    SETTINGS_PREFIX,
+    PreclearedClient,
+)
 from sellbird.models.company import Company
 from sellbird.models.prospect import COMPANY_INBOX_SOURCE, Prospect
 from sellbird.state import StateManager
@@ -79,11 +83,18 @@ def with_check(sender, transport, api_key=""):
 
 
 async def queue(state, pid, step=1, kind="sequence", to="jane@acme.com", campaign="c1"):
-    return await state.add_outbox_item(
+    if kind == "sequence" and step > 1:
+        from sellbird.operator_center import set_automation
+
+        await set_automation(state, "follow_up_automation", True)
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email=to, subject="hello",
-        body="Fine body. Question?", send_at=_now_iso(), status="approved",
+        body="Fine body. Question?", send_at=_now_iso(), status="pending_review",
         campaign_id=campaign if kind == "sequence" else "", step=step, kind=kind,
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 async def days_pass(state, days=4):
@@ -95,11 +106,10 @@ async def days_pass(state, days=4):
 
 
 async def logged_receipts(state):
-    async with aiosqlite.connect(state.db_path) as db:
-        async with db.execute(
-            "SELECT details_json FROM actions WHERE action_type = 'email_sent'"
-        ) as cursor:
-            rows = await cursor.fetchall()
+    async with aiosqlite.connect(state.db_path) as db, db.execute(
+        "SELECT details_json FROM actions WHERE action_type = 'email_sent'"
+    ) as cursor:
+        rows = await cursor.fetchall()
     return [json.loads(r[0]).get("precleared_receipt", "") for r in rows]
 
 
@@ -708,7 +718,7 @@ async def test_changed_decision_inputs_require_a_new_check(state):
 async def test_legacy_address_only_cache_entry_is_not_reused(state):
     await state.set_setting(SETTINGS_PREFIX + "person@example.com", json.dumps({
         "verdict": "ok_to_email", "reason": "", "receipt_id": "cc_rcpt_OLD0000000001",
-        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "checked_at": datetime.now(UTC).isoformat(),
     }))
     calls = []
     client = PreclearedClient("GB", transport=mock_precleared(calls, CONSENT_BODY))

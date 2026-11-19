@@ -8,26 +8,36 @@ and only once, however many senders run.
 """
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from sellbird.state import MANUAL_SEND_KEY
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 
 def _now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 async def _approved(state, pid, step=2):
-    return await state.add_outbox_item(
+    if step > 1:
+        from sellbird.operator_center import set_automation
+
+        await set_automation(state, "follow_up_automation", True)
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="hello there",
         body="A short, plain note. Question?", send_at=_now_iso(),
-        status="approved", campaign_id="c1", step=step,
+        status="pending_review", campaign_id="c1", step=step,
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 async def _reply_lands(state, pid):
@@ -109,7 +119,9 @@ async def test_a_bounce_recorded_just_after_the_claim_still_stops_the_send(state
     provider = FakeProvider()
     await make_sender(state, provider)._drain_due()
     assert provider.sent == []
-    assert (await state.get_outbox_item(item_id))["status"] == "failed"
+    item = await state.get_outbox_item(item_id)
+    assert item["status"] == "cancelled"
+    assert "invalid" in item["error"]
 
 
 @pytest.mark.asyncio
@@ -142,7 +154,7 @@ async def test_claim_takes_only_approved_items(state):
 
 
 @pytest.mark.asyncio
-async def test_a_send_that_raises_is_failed_not_retried(state):
+async def test_a_send_that_raises_has_unknown_delivery_and_is_not_retried(state):
     pid = await seed_prospect(state, status="contacted")
     item_id = await _approved(state, pid)
 
@@ -152,7 +164,7 @@ async def test_a_send_that_raises_is_failed_not_retried(state):
     await make_sender(state, BrokenProvider())._drain_due()
     item = await state.get_outbox_item(item_id)
     # It may have gone out before the error, so it is never sent again.
-    assert item["status"] == "failed"
+    assert item["status"] == "unknown_delivery"
     assert "connection reset" in item["error"]
 
 
@@ -163,7 +175,7 @@ async def test_an_email_stuck_sending_is_failed_after_a_while_never_resent(state
     fresh = await _approved(state, pid, step=3)
     await state.claim_outbox_item(stuck)
     await state.claim_outbox_item(fresh)
-    long_ago = (datetime.now(timezone.utc).replace(tzinfo=None)
+    long_ago = (datetime.now(UTC).replace(tzinfo=None)
                 - timedelta(hours=1)).isoformat()
     async with state._connect() as db:  # backdate the claim (Sellbird crashed)
         await db.execute("UPDATE outbox SET updated_at = ? WHERE id = ?", (long_ago, stuck))
@@ -184,12 +196,15 @@ async def test_the_send_uses_the_text_as_it_is_when_claimed(state, monkeypatch):
     # The queue is read once per cycle; the draft can be edited and
     # re-approved during the pacing pauses before its turn comes.
     pid = await seed_prospect(state, status="contacted")
-    item_id = await _approved(state, pid)
+    await _approved(state, pid)
     real_claim = state.claim_outbox_item
 
     async def edited_before_its_turn(item_id):
-        await state.update_outbox_item(
-            item_id, subject="edited subject", body="Edited, plain note. Question?")
+        await state.update_outbox_item(item_id, status="pending_review")
+        assert await state.edit_outbox_draft(
+            item_id, "edited subject", "Edited, plain note. Question?"
+        ) == 1
+        assert await state.approve_outbox(item_id) == 1
         return await real_claim(item_id)
     monkeypatch.setattr(state, "claim_outbox_item", edited_before_its_turn)
 
@@ -201,7 +216,7 @@ async def test_the_send_uses_the_text_as_it_is_when_claimed(state, monkeypatch):
 
 async def _stuck_since(state, item_id, hours=1):
     await state.claim_outbox_item(item_id)
-    long_ago = (datetime.now(timezone.utc).replace(tzinfo=None)
+    long_ago = (datetime.now(UTC).replace(tzinfo=None)
                 - timedelta(hours=hours)).isoformat()
     async with state._connect() as db:
         await db.execute("UPDATE outbox SET updated_at = ? WHERE id = ?", (long_ago, item_id))
@@ -254,7 +269,7 @@ async def test_claim_refuses_an_email_not_due_yet(state):
     # Rescheduled since the queue was read: it waits for its new time.
     pid = await seed_prospect(state, status="contacted")
     item_id = await _approved(state, pid)
-    later = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1)).isoformat()
+    later = (datetime.now(UTC).replace(tzinfo=None) + timedelta(days=1)).isoformat()
     await state.update_outbox_item(item_id, send_at=later)
     assert await state.claim_outbox_item(item_id) is False
     assert (await state.get_outbox_item(item_id))["status"] == "approved"

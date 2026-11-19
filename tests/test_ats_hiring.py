@@ -6,7 +6,6 @@ links on its OWN site (never by guessing tokens), reads that one feed, and
 records the roles that match ``icp.hiring_signals`` (or ``icp.titles``).
 """
 
-import json
 import os
 import tempfile
 from types import SimpleNamespace
@@ -16,12 +15,25 @@ import pytest
 import pytest_asyncio
 
 from sellbird.collectors.ats import (
-    MAX_FEED_BYTES, Board, detect_board, feed_url, matching_roles, parse_feed,
-    read_board, role_keywords,
+    MAX_FEED_BYTES,
+    Board,
+    detect_board,
+    feed_url,
+    matching_roles,
+    parse_feed,
+    read_board,
+    role_keywords,
 )
 from sellbird.collectors.discover import (
-    Business, DiscoveryProvider, DiscoveryQuery, PRESETS, _observations, build_queries, is_junk,
-    preset_problem, run_discovery,
+    PRESETS,
+    Business,
+    DiscoveryProvider,
+    DiscoveryQuery,
+    _observations,
+    build_queries,
+    is_junk,
+    preset_problem,
+    run_discovery,
 )
 from sellbird.collectors.profile import ProfileCollector, profile_companies
 from sellbird.models.company import Company
@@ -441,7 +453,7 @@ class _OneHit(DiscoveryProvider):
 async def test_a_careers_subdomain_hit_is_recorded_as_the_company(state, monkeypatch):
     from sellbird.collectors import discover as D
     monkeypatch.setitem(D.PROVIDERS, "fake", _OneHit("careers.acme.com"))
-    monkeypatch.setattr("sellbird.config.load_env", lambda: SimpleNamespace(model_dump=lambda: {}),
+    monkeypatch.setattr("sellbird.config.load_env", lambda: SimpleNamespace(model_dump=dict),
                         raising=False)
     await seed_signal_catalog(state)
     await state.set_signal_status("FOUND_IN_SERP", "confirmed")
@@ -520,7 +532,7 @@ async def test_a_failing_board_read_keeps_the_other_signals(monkeypatch):
 async def test_deeply_nested_json_reads_as_none(monkeypatch):
     # Deep nesting makes json.loads raise RecursionError on 3.11/3.12; newer
     # Pythons parse it. Simulate the raise so every version checks the catch.
-    import sellbird.collectors.ats as ats
+    from sellbird.collectors import ats
 
     def too_deep(_):
         raise RecursionError("maximum recursion depth exceeded")
@@ -598,7 +610,7 @@ def test_the_hiring_preset_needs_roles():
 async def test_hiring_preset_hits_on_ats_hosts_are_never_prospects(state, monkeypatch, domain):
     from sellbird.collectors import discover as D
     monkeypatch.setitem(D.PROVIDERS, "fake", _OneHit(domain))
-    monkeypatch.setattr("sellbird.config.load_env", lambda: SimpleNamespace(model_dump=lambda: {}),
+    monkeypatch.setattr("sellbird.config.load_env", lambda: SimpleNamespace(model_dump=dict),
                         raising=False)
     await seed_signal_catalog(state)
     await state.set_signal_status("FOUND_IN_SERP", "confirmed")

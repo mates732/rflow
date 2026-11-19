@@ -6,6 +6,7 @@ missing email leaves the prospect 'new'. The heartbeat used to count every
 every cycle, the Writer had nothing to do, and Scout never ran again.
 """
 
+from datetime import UTC
 from types import SimpleNamespace
 
 import pytest
@@ -55,9 +56,10 @@ async def test_guessed_emails_alone_lead_back_to_prospecting(state):
 
 async def age_all(state, days):
     """Pretend every prospect was found ``days`` ago."""
+    from datetime import datetime, timedelta
+
     import aiosqlite
-    from datetime import datetime, timedelta, timezone
-    then = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)).isoformat()
+    then = (datetime.now(UTC).replace(tzinfo=None) - timedelta(days=days)).isoformat()
     async with aiosqlite.connect(state.db_path) as db:
         await db.execute("UPDATE prospects SET created_at = ?", (then,))
         await db.commit()
@@ -229,7 +231,7 @@ async def _all_conversations(state):
 @pytest.mark.asyncio
 async def test_a_real_reply_after_an_auto_reply_stays_in_the_thread_with_you(tmp_path, monkeypatch):
     # You may already have answered by hand, so Sellbird doesn't draft over you.
-    state, handler, pid = await _handler(tmp_path, monkeypatch, ["ooo", "interested"])
+    state, handler, _pid = await _handler(tmp_path, monkeypatch, ["ooo", "interested"])
     await handler._process_reply("jane@acme.example", "I'm away until Monday.", "u1")
     await handler._process_reply("jane@acme.example", "Back now. Tell me more.", "u2")
 
@@ -242,7 +244,7 @@ async def test_a_real_reply_after_an_auto_reply_stays_in_the_thread_with_you(tmp
 
 @pytest.mark.asyncio
 async def test_a_reply_after_an_escalation_is_never_answered(tmp_path, monkeypatch):
-    state, handler, pid = await _handler(tmp_path, monkeypatch, ["escalate", "interested"])
+    state, handler, _pid = await _handler(tmp_path, monkeypatch, ["escalate", "interested"])
     await handler._process_reply("jane@acme.example", "Stop this now.", "u1")
     await handler._process_reply("jane@acme.example", "Tell me more.", "u2")
 
@@ -262,14 +264,22 @@ async def test_an_opt_out_after_a_hand_off_still_opts_out(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_conversation_handed_back_to_sellbird_is_answered_again(tmp_path, monkeypatch):
-    state, handler, pid = await _handler(tmp_path, monkeypatch, ["ooo", "interested"])
+async def test_positive_interest_after_handoff_is_routed_to_a_human(tmp_path, monkeypatch):
+    state, handler, _pid = await _handler(tmp_path, monkeypatch, ["ooo", "interested"])
+    from sellbird.operator_center import update_controls
+    await update_controls(state, {
+        "auto_processing_enabled": True,
+        "auto_reply_enabled": True,
+        "allowed_categories": ["service_question"],
+    })
     await handler._process_reply("jane@acme.example", "I'm away until Monday.", "u1")
     convo = (await state.get_conversations_by_status("needs_human"))[0]
     await state.update_conversation(convo.id, status="open")
     await handler._process_reply("jane@acme.example", "Back now. Tell me more.", "u2")
 
-    assert len(await state.get_outbox()) == 1
+    assert len(await state.get_outbox()) == 0
+    convos = await _all_conversations(state)
+    assert len(convos) == 1 and convos[0].status == "needs_human"
 
 
 @pytest.mark.asyncio
@@ -282,9 +292,10 @@ async def test_an_auto_reply_hand_off_keeps_instantly_replies_being_read(state):
 
 
 def _instantly_with_a_draft_and_an_open_conversation(monkeypatch, state, calls, stop, read_ok):
-    from tests.test_send_window import BASE, _patch_heartbeat
-    from sellbird.agents import handler as handler_mod, sender as sender_mod
+    from sellbird.agents import handler as handler_mod
+    from sellbird.agents import sender as sender_mod
     from sellbird.config import SellbirdConfig
+    from tests.test_send_window import BASE, _patch_heartbeat
     cfg = SellbirdConfig(**BASE, channels={"email": {"provider": "instantly", "require_approval": False}})
     main_mod = _patch_heartbeat(monkeypatch, cfg, state, calls, stop)
     monkeypatch.setattr(main_mod, "in_quiet_hours", lambda c: False)

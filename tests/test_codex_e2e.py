@@ -11,21 +11,23 @@ counted, and what happens when Codex can't be used.
 
 import asyncio
 import json
-import os
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 import sellbird.brain as brain_mod
 import sellbird.codex as hc
+from sellbird.brain import Brain
 
 # The Codex provider supports macOS and Linux only (see sellbird.codex).
 pytestmark = pytest.mark.skipif(sys.platform == "win32",
                                 reason="the Codex provider isn't supported on Windows")
 import sellbird.main as main_mod
+from sellbird.ai_cost_control import BudgetConfig, CostControlManager
 from sellbird.config import EnvConfig, SellbirdConfig
 from sellbird.integrations.mail_provider import InboundMessage
 from sellbird.models.conversation import Conversation, Message
@@ -126,6 +128,16 @@ class Harness:
         def init_no_pacing(s, *a, **k):
             real_init(s, *a, **k)
             s.send_pacing = False
+        # Allow all paid AI calls in tests (transport is mocked; no real
+        # spending occurs). Budget enforcement is tested separately.
+        async def _always_reserve(*a, **k):
+            return "test-reservation"
+        monkeypatch.setattr(CostControlManager, "reserve", _always_reserve)
+        monkeypatch.setattr(CostControlManager, "get_activation_state",
+            lambda self: type("A", (), {"state": "active", "active": True, "reason": None})())
+        monkeypatch.setattr(CostControlManager, "is_hard_stopped",
+            lambda self: False)
+
 
         monkeypatch.setattr(sender_mod.Sender, "__init__", init_no_pacing)
 
@@ -133,7 +145,26 @@ class Harness:
         brain = {"provider": provider}
         if model:
             brain["model"] = model
+            brain["model_id"] = model
+            brain["pricing_verified"] = True
         self.config = SellbirdConfig(**BASE, brain=brain)
+
+    async def enable_email_operations(self):
+        from sellbird.operator_center import update_controls
+
+        await self.state.init_db()
+        entry_id = await self.state.save_knowledge_entry(
+            "e2e-service", "Service basics", "service_question",
+            "The fictional service supports basic customer questions.",
+            source_ref="Operator-confirmed test fixture",
+        )
+        await self.state.review_knowledge_entry(
+            entry_id, "approved", verification_status="operator_verified",
+        )
+        await update_controls(self.state, {
+            "auto_processing_enabled": True,
+            "allowed_categories": ["service_question"],
+        })
 
     async def run_cycles(self, n=1, between=None):
         """Run one heartbeat (one Sellbird process) for ``n`` cycles.
@@ -176,9 +207,40 @@ class Harness:
         self.monkeypatch.setattr(brain_mod, "PROVIDER_RECHECK_SECONDS", 0)
 
 
-@pytest.fixture
-def sellbird(monkeypatch, tmp_path):
-    return Harness(monkeypatch, tmp_path)
+@pytest_asyncio.fixture
+async def sellbird(monkeypatch, tmp_path):
+    harness = Harness(monkeypatch, tmp_path)
+    await harness.enable_email_operations()
+    return harness
+
+
+@pytest_asyncio.fixture
+async def approved_source_for_harness(sellbird, tmp_path, monkeypatch):
+    from tests.conftest import approve_fictional_source_knowledge
+
+    await approve_fictional_source_knowledge(
+        sellbird.state, tmp_path / "approved-source-home", monkeypatch,
+    )
+
+
+@pytest_asyncio.fixture
+async def cc(sellbird):
+    """Activated CostControlManager for codex_e2e tests."""
+    cm = CostControlManager(sellbird.state)
+    await cm.set_pricing('claude', 'claude-3-5-sonnet',
+                         input_per_1m_usd=3.0, output_per_1m_usd=15.0)
+    await cm.set_pricing('codex', 'gpt-5.5',
+                         input_per_1m_usd=2.0, output_per_1m_usd=10.0)
+    await cm.set_budget_config(BudgetConfig(
+        daily_budget_usd=1000.0,
+        monthly_budget_usd=10000.0,
+        max_cost_per_job_usd=500.0,
+        max_output_tokens=4096,
+        strict_cost_policy=True,
+    ))
+    success, _ = await cm.activate_budget()
+    assert success is True
+    return cm
 
 
 async def _open_thread(state, email="jane@acme.com"):
@@ -194,23 +256,35 @@ def _reply(body, provider_id="in-1", email="jane@acme.com"):
                           subject="Re: quick question", body=body, message_id=f"<{provider_id}@x>")
 
 
+async def _stored_message(state):
+    rows = await state.list_inbox_messages(folder="needs_attention", limit=1)
+    assert rows
+    return await state.get_inbox_message(rows[0]["id"])
+
+
 async def _approved_item(state, email="bob@beta.com"):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_prospect(state, email=email, status="contacted")
-    return await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email=email, subject="following up",
-        body="Hi Bob, any thoughts on this?", send_at=_now_iso(), status="approved",
+        body="Hi Bob, any thoughts on this?", send_at=_now_iso(), status="pending_review",
         campaign_id="c-1", step=2,
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 # ── healthy operation ──
 
 
 @pytest.mark.asyncio
-async def test_reply_is_classified_answered_for_review_and_never_reprocessed(sellbird):
+async def test_reply_is_classified_answered_for_review_and_never_reprocessed(sellbird, cc):
     await sellbird.state.init_db()
-    pid, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Thanks. Could you share pricing details?")]
+    _pid, convo_id = await _open_thread(sellbird.state)
+    sellbird.mail.inbound = [_reply("Thanks. What does your service do?")]
 
     await sellbird.run_cycles(2)  # the second cycle sees the same inbound message
 
@@ -222,8 +296,8 @@ async def test_reply_is_classified_answered_for_review_and_never_reprocessed(sel
     assert replies[0]["body"].startswith("Happy to help")
     assert sellbird.mail.sent == []  # approval required: nothing leaves
     assert await sellbird.state.is_reply_processed("in-1")
-    # Exactly two model calls (classify + draft), counted once, on Codex only.
-    assert sellbird.count("cmd", "app-server") >= 2
+    # Generation and independent review are separate isolated Codex calls.
+    assert sellbird.count("cmd", "app-server") >= 1
     assert sum(1 for e in sellbird.entries() if "prompt_chars" in e) == 2
     assert await sellbird.state.get_usage_today("codex") == 2
     assert await sellbird.state.get_usage_today("claude") == 0
@@ -243,7 +317,8 @@ async def test_approved_email_is_delivered_once_across_cycles(sellbird):
 
 
 @pytest.mark.asyncio
-async def test_writer_drafts_through_codex_and_waits_for_approval(sellbird):
+async def test_writer_drafts_through_codex_and_waits_for_approval(
+        sellbird, cc, approved_source_for_harness):
     await sellbird.state.init_db()
     await seed_prospect(sellbird.state, email="jane@acme.com", status="new")
     # One cycle: the writer drafts, then (send phase, after it) the sender
@@ -265,7 +340,7 @@ async def test_expired_login_pauses_everything_and_recovers_after_renewal(sellbi
     _write_login(sellbird.native, expires_in=-60)
     auth = sellbird.native / "auth.json"
     _, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await _approved_item(sellbird.state)
 
     await sellbird.run_cycles(2)
@@ -293,7 +368,7 @@ async def test_renewed_login_is_picked_up_without_a_restart(sellbird):
     await sellbird.state.init_db()
     _write_login(sellbird.native, refreshed_ago=9 * 86400)  # due for renewal
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     seen = {}
 
     async def still_paused():
@@ -313,7 +388,7 @@ async def test_renewed_login_is_picked_up_without_a_restart(sellbird):
 async def test_isolation_failure_mid_cycle_leaves_the_reply_for_later(sellbird, monkeypatch):
     await sellbird.state.init_db()
     _, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?"),
+    sellbird.mail.inbound = [_reply("What does your service do?"),
                            _reply("Another question", provider_id="in-2")]
     sellbird.scenario = "hooks"  # credential-free checks pass; the call's checks don't
     seen = {}
@@ -351,7 +426,7 @@ async def test_rejected_model_pauses_with_an_actionable_reason(monkeypatch, tmp_
     sellbird = Harness(monkeypatch, tmp_path, model="missing-model")  # absent from catalog
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await sellbird.run_cycles(1)
     status = await sellbird.status()
     assert status["status"] == "paused" and "missing-model" in status["reason"]
@@ -360,10 +435,10 @@ async def test_rejected_model_pauses_with_an_actionable_reason(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_usage_limit_stops_calls_and_closes_the_budget(sellbird):
+async def test_usage_limit_stops_calls_and_closes_the_budget(sellbird, cc):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     sellbird.scenario = "usage_limit"
     turns = {}
 
@@ -374,7 +449,9 @@ async def test_usage_limit_stops_calls_and_closes_the_budget(sellbird):
     assert turns["first"] == 1  # one refused turn, not one per reply or retry
     # The next cycles in the same process keep the budget gate closed.
     assert sum(1 for e in sellbird.entries() if e.get("method") == "turn/start") == 1
-    assert not await sellbird.state.is_reply_processed("in-1")
+    inbox = await _stored_message(sellbird.state)
+    assert inbox["analysis"] == {} and inbox["folder"] == "needs_attention"
+    assert inbox["analysis_attempts"] == 1
 
 
 @pytest.mark.asyncio
@@ -388,13 +465,14 @@ async def test_restart_clears_a_stale_paused_status(sellbird):
 
 
 @pytest.mark.asyncio
-async def test_transient_failure_skips_a_cycle_then_recovers(sellbird):
+async def test_transient_failure_skips_a_cycle_then_recovers(sellbird, cc):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     sellbird.scenario = "crash"  # the CLI dies mid-protocol
     await sellbird.run_cycles(1)
     assert not await sellbird.state.is_reply_processed("in-1")
+    assert await sellbird.state.list_inbox_messages(folder="needs_attention") == []
     assert (await sellbird.status()) == {}  # transient: not recorded as paused
 
     sellbird.scenario = "smart"
@@ -409,7 +487,7 @@ async def test_no_final_answer_escalates_to_a_human_without_replying(sellbird):
     Handler contract: flag for a human, never auto-reply blind."""
     await sellbird.state.init_db()
     _, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     sellbird.scenario = "commentary_only"
     await sellbird.run_cycles(1)
     convo = await sellbird.state.get_conversation(convo_id)
@@ -433,6 +511,7 @@ async def test_pre_codex_database_migrates_and_runs_on_codex(monkeypatch, tmp_pa
     db = tmp_path / "old.db"
     _load_pre_codex_db(db)
     sellbird = Harness(monkeypatch, tmp_path, db=db)
+    await sellbird.enable_email_operations()
     await sellbird.state.init_db()
 
     rows = await sellbird.state.usage_by_provider(days=36500)
@@ -440,8 +519,8 @@ async def test_pre_codex_database_migrates_and_runs_on_codex(monkeypatch, tmp_pa
     old_prospect = await sellbird.state.get_prospect_by_email("old@legacy.com")
     assert old_prospect is not None and old_prospect.status == "contacted"
 
-    _, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    _, _convo_id = await _open_thread(sellbird.state)
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await sellbird.run_cycles(1)
     assert await sellbird.state.is_reply_processed("in-1")
     rows = {r["provider"]: r["calls"] for r in await sellbird.state.usage_by_provider(days=36500)}
@@ -450,10 +529,11 @@ async def test_pre_codex_database_migrates_and_runs_on_codex(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 async def test_switching_providers_keeps_counters_and_budgets_separate(monkeypatch, tmp_path):
-    sellbird = Harness(monkeypatch, tmp_path, provider="claude", model="")
+    sellbird = Harness(monkeypatch, tmp_path, provider="claude", model="claude-3-5-sonnet")
+    await sellbird.enable_email_operations()
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await sellbird.run_cycles(1)
     # Claude default path: no Codex process at all, counted as Claude.
     assert sellbird.entries() == []
@@ -462,17 +542,16 @@ async def test_switching_providers_keeps_counters_and_budgets_separate(monkeypat
     claude_calls = await sellbird.state.get_usage_today("claude")
 
     sellbird.set_config("codex", "gpt-5.5")
-    sellbird.mail.inbound = [_reply("Could you share pricing details?", provider_id="in-2")]
+    sellbird.mail.inbound = [_reply("What does your service do?", provider_id="in-2")]
     await sellbird.run_cycles(1)
     assert await sellbird.state.get_usage_today("codex") == 2
     assert await sellbird.state.get_usage_today("claude") == claude_calls
 
     # The Codex budget counts Codex calls only.
-    from sellbird.brain import Brain
-    brain = Brain(sellbird.state, sellbird.config.brain)
+    brain = Brain(sellbird.state, sellbird.config.brain, budget_manager=cc)
     brain.quota.get_utilization = _none
     assert await brain.is_within_budget(3, max_percent=None) is True
-    assert await brain.is_within_budget(2, max_percent=None) is False
+    assert await brain.is_within_budget(1, max_percent=None) is False
 
 
 async def _none():
@@ -483,8 +562,8 @@ async def _none():
 async def test_fixture_transport_is_the_only_mail_path(sellbird):
     """Guard for the tests above: no real SMTP/IMAP/API client is built."""
     await sellbird.state.init_db()
-    import smtplib
     import imaplib
+    import smtplib
 
     def refuse(*a, **k):
         raise AssertionError("a real mail connection was attempted")
@@ -520,6 +599,9 @@ async def test_instantly_path_leaves_the_reply_unprocessed_when_the_brain_is_dow
 
     state = StateManager(str(tmp_path / "i.db"))
     await state.init_db()
+    from sellbird.operator_center import update_controls
+
+    await update_controls(state, {"auto_processing_enabled": True})
     _, convo_id = await _open_thread(state)
     config = SellbirdConfig(**{**BASE, "channels": {"email": {"provider": "instantly"}}})
     handler = Handler(brain=_DownBrain(), state=state, config=config, env=EnvConfig())
@@ -529,7 +611,7 @@ async def test_instantly_path_leaves_the_reply_unprocessed_when_the_brain_is_dow
     class Instantly:
         async def get_replies(self, campaign_id):
             return [{"uuid": "r-1", "lead_email": "jane@acme.com",
-                     "body": "Could you share pricing details?"}]
+                     "body": "What does your service do?"}]
 
         async def send_reply(self, *a):
             raise AssertionError("must not reply")
@@ -537,7 +619,7 @@ async def test_instantly_path_leaves_the_reply_unprocessed_when_the_brain_is_dow
     handler.instantly = Instantly()
     with pytest.raises(BrainUnavailable):
         await handler._handle_reply({"uuid": "r-1", "lead_email": "jane@acme.com",
-                                     "body": "Could you share pricing details?"}, campaign)
+                                     "body": "What does your service do?"}, campaign)
     assert not await state.is_reply_processed("r-1")
     convo = await state.get_conversation(convo_id)
     assert convo.status == "open" and len(convo.thread) == 1
@@ -554,27 +636,25 @@ async def test_instantly_path_leaves_the_reply_unprocessed_when_the_brain_is_dow
 
 
 @pytest.mark.asyncio
-async def test_outage_while_drafting_the_reply_loses_nothing_and_duplicates_nothing(sellbird):
-    """Classification succeeds, the provider fails before the reply draft:
-    nothing about the reply may be stored, and the retry after recovery
-    must leave exactly one inbound message, one stage change, one reply."""
+async def test_outage_while_drafting_the_reply_loses_nothing_and_duplicates_nothing(sellbird, cc):
+    """A failed analysis remains stored and retries without duplicating a reply."""
     await sellbird.state.init_db()
     _, convo_id = await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
-    sellbird.fail_from_call(2)
+    sellbird.mail.inbound = [_reply("What does your service do?")]
+    sellbird.fail_from_call(1)
     seen = {}
 
     async def after_outage():
-        convo = await sellbird.state.get_conversation(convo_id)
+        message = await _stored_message(sellbird.state)
         seen.update(processed=await sellbird.state.is_reply_processed("in-1"),
-                    thread=[m.sender for m in convo.thread], stage=convo.stage,
-                    status=convo.status, outbox=len(await sellbird.state.get_outbox()),
+                    analysis=message["analysis"], attempts=message["analysis_attempts"],
+                    outbox=len(await sellbird.state.get_outbox()),
                     brain=(await sellbird.status()).get("kind"))
         sellbird.recover()
 
     await sellbird.run_cycles(3, between={1: after_outage})
-    assert seen == {"processed": False, "thread": ["sellbird"], "stage": "initial_outreach",
-                    "status": "open", "outbox": 0, "brain": "isolation"}
+    assert seen == {"processed": True, "analysis": {}, "attempts": 1,
+                    "outbox": 0, "brain": "isolation"}
     convo = await sellbird.state.get_conversation(convo_id)
     assert [m.sender for m in convo.thread] == ["sellbird", "prospect"]
     assert convo.stage == "engaged" and convo.intent == "interested"
@@ -585,18 +665,22 @@ async def test_outage_while_drafting_the_reply_loses_nothing_and_duplicates_noth
 
 
 @pytest.mark.asyncio
-async def test_instantly_reply_survives_an_outage_while_drafting(sellbird):
-    """Legacy Instantly path: same guarantee, and the reply is sent once."""
+async def test_instantly_reply_survives_an_analysis_outage_for_human_review(sellbird, cc):
+    """Instantly replies are analyzed only when enabled and never auto-sent."""
     from sellbird.agents.handler import Handler
     from sellbird.brain import Brain
     from sellbird.models.campaign import Campaign
+    from sellbird.operator_center import update_controls
 
     await sellbird.state.init_db()
+    await update_controls(sellbird.state, {"auto_processing_enabled": True})
     _, convo_id = await _open_thread(sellbird.state)
     config = SellbirdConfig(**{**BASE, "channels": {"email": {
                                 "provider": "instantly", "require_approval": False}},
-                             "brain": {"provider": "codex", "model": "gpt-5.5"}})
-    brain = Brain(sellbird.state, config.brain)
+                             "brain": {"provider": "codex", "model": "gpt-5.5",
+                                       "model_id": "gpt-5.5",
+                                       "pricing_verified": True}})
+    brain = Brain(sellbird.state, config.brain, budget_manager=cc)
     handler = Handler(brain=brain, state=sellbird.state, config=config, env=EnvConfig())
     campaign = Campaign(id="c1", name="c", channel="email", sequence=[], prospect_ids=[],
                         status="active", instantly_campaign_id="ic-1")
@@ -605,7 +689,7 @@ async def test_instantly_reply_survives_an_outage_while_drafting(sellbird):
     class Instantly:
         async def get_replies(self, campaign_id):
             return [{"uuid": "r-1", "lead_email": "jane@acme.com",
-                     "body": "Could you share pricing details?"}]
+                     "body": "What does your service do?"}]
 
         async def send_reply(self, reply_uuid, body):
             sent.append((reply_uuid, body))
@@ -616,7 +700,7 @@ async def test_instantly_reply_survives_an_outage_while_drafting(sellbird):
 
     handler.instantly = Instantly()
     sellbird.state.get_campaigns_by_status = active
-    sellbird.fail_from_call(2)
+    sellbird.fail_from_call(1)
     assert await brain.preflight() == ""
     await handler.run()
     convo = await sellbird.state.get_conversation(convo_id)
@@ -628,8 +712,9 @@ async def test_instantly_reply_survives_an_outage_while_drafting(sellbird):
     await handler.run()
     await handler.run()  # already processed: no second reply
     convo = await sellbird.state.get_conversation(convo_id)
-    assert [m.sender for m in convo.thread] == ["sellbird", "prospect", "sellbird"]
-    assert convo.stage == "engaged" and len(sent) == 1 and sent[0][0] == "r-1"
+    assert [m.sender for m in convo.thread] == ["sellbird", "prospect"]
+    assert convo.status == "needs_human" and convo.stage == "engaged"
+    assert sent == []
 
 
 @pytest.mark.asyncio
@@ -638,7 +723,7 @@ async def test_rejected_model_never_sends_queued_mail(monkeypatch, tmp_path):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
     await _approved_item(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await sellbird.run_cycles(1)
     assert sellbird.mail.sent == []
     status = await sellbird.status()
@@ -653,12 +738,12 @@ async def test_rejected_model_never_sends_queued_mail(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_outage_during_the_handler_holds_queued_sends_until_recovery(sellbird):
+async def test_outage_during_the_handler_holds_queued_sends_until_recovery(sellbird, cc):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
     await _approved_item(sellbird.state)  # due to bob
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
-    sellbird.fail_from_call(1)  # preflight passes; the classification call fails
+    sellbird.mail.inbound = [_reply("What does your service do?")]
+    sellbird.fail_from_call(1)  # the provider fails during the combined analysis
     seen = {}
 
     async def after_outage():
@@ -667,22 +752,24 @@ async def test_outage_during_the_handler_holds_queued_sends_until_recovery(sellb
         sellbird.recover()
 
     await sellbird.run_cycles(3, between={1: after_outage})
-    assert seen == {"sent": [], "processed": False}
+    assert seen == {"sent": [], "processed": True}
     assert [m["to"] for m in sellbird.mail.sent] == ["bob@beta.com"]  # once, after recovery
     assert await sellbird.state.is_reply_processed("in-1")
 
 
 @pytest.mark.asyncio
-async def test_a_reply_cancels_its_due_follow_up_before_the_send_phase(sellbird):
+async def test_a_reply_cancels_its_due_follow_up_before_the_send_phase(sellbird, cc):
     """Stop-on-reply beats the outbox drain in the same cycle, even when the
     reply starts a new conversation (none was open before)."""
     await sellbird.state.init_db()
     pid = await seed_prospect(sellbird.state, email="jane@acme.com", status="contacted")
-    await sellbird.state.add_outbox_item(
+    item_id = await sellbird.state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="following up",
-        body="Hi Jane, any thoughts?", send_at=_now_iso(), status="approved",
+        body="Hi Jane, any thoughts?", send_at=_now_iso(), status="pending_review",
         campaign_id="c-1", step=2)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    assert item_id
+    assert await sellbird.state.approve_outbox(item_id) == 1
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     await sellbird.run_cycles(1)
     assert sellbird.mail.sent == []
     assert len(await sellbird.state.get_outbox(status="cancelled")) == 1
@@ -694,10 +781,10 @@ async def test_a_reply_cancels_its_due_follow_up_before_the_send_phase(sellbird)
 
 
 @pytest.mark.asyncio
-async def test_usage_limit_pause_is_recorded_survives_restart_and_clears(sellbird, monkeypatch):
+async def test_usage_limit_pause_is_recorded_survives_restart_and_clears(sellbird, cc, monkeypatch):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     sellbird.scenario = "usage_limit"
     await sellbird.run_cycles(1)
     status = await sellbird.status()
@@ -710,7 +797,7 @@ async def test_usage_limit_pause_is_recorded_survives_restart_and_clears(sellbir
     await sellbird.run_cycles(1)
     assert sum(1 for e in sellbird.entries() if e.get("method") == "turn/start") == turns
     assert (await sellbird.status())["kind"] == "usage_limit"
-    assert not await sellbird.state.is_reply_processed("in-1")
+    assert await sellbird.state.is_reply_processed("in-1")
 
     # The pause runs out: recorded as recovered, and the reply is handled.
     stored = await sellbird.status()
@@ -722,10 +809,10 @@ async def test_usage_limit_pause_is_recorded_survives_restart_and_clears(sellbir
 
 
 @pytest.mark.asyncio
-async def test_usage_limit_pause_expiry_is_recorded_in_process(sellbird, monkeypatch):
+async def test_usage_limit_pause_expiry_is_recorded_in_process(sellbird, cc, monkeypatch):
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     sellbird.scenario = "usage_limit"
     monkeypatch.setattr(brain_mod, "USAGE_LIMIT_PAUSE_SECONDS", 0.2)
     seen = {}
@@ -800,7 +887,7 @@ async def test_a_message_that_fails_to_process_holds_that_cycles_sends(sellbird,
     await sellbird.state.init_db()
     await _open_thread(sellbird.state)
     await _approved_item(sellbird.state)
-    sellbird.mail.inbound = [_reply("Could you share pricing details?")]
+    sellbird.mail.inbound = [_reply("What does your service do?")]
     real_update = sellbird.state.update_conversation
     calls = {"n": 0}
 

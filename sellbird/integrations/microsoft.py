@@ -32,12 +32,10 @@ import socket
 import time
 import webbrowser
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from sellbird.paths import PROJECT_ROOT
-from sellbird.workspace_home import current_home
 from sellbird.integrations.mail_provider import (
     InboundMessage,
     MailIdentity,
@@ -50,6 +48,8 @@ from sellbird.integrations.mail_provider import (
     save_if_signed_in_as,
 )
 from sellbird.integrations.signature import SignatureError, load_signature, render_html
+from sellbird.paths import PROJECT_ROOT
+from sellbird.workspace_home import current_home
 
 logger = logging.getLogger("sellbird.microsoft")
 
@@ -81,7 +81,7 @@ TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 _SELECT = ",".join((
     "id", "subject", "from", "body", "internetMessageId", "conversationId",
-    "receivedDateTime", "internetMessageHeaders",
+    "receivedDateTime", "internetMessageHeaders", "toRecipients", "hasAttachments",
 ))
 
 
@@ -201,7 +201,7 @@ class MicrosoftProvider(MailProvider):
         (a 503 may already have been processed, so repeating it could email
         twice; a 429 never was) and any_2xx_ok=True (any 2xx means Graph
         accepted the message, whatever the body)."""
-        path = url[len(GRAPH):] if url.startswith(GRAPH) else url
+        path = url.removeprefix(GRAPH)
         token = await self._token()
         all_headers = {"Authorization": f"Bearer {token}", **(headers or {})}
         for attempt in (1, 2):
@@ -280,6 +280,9 @@ class MicrosoftProvider(MailProvider):
         replies are matched on it). A reply is drafted with createReply on
         the prospect's message, which sets In-Reply-To/References. With a
         signature, the body is HTML and the logo is attached inline."""
+        from sellbird import outreach
+        if await outreach.transport_required(self.config, getattr(self, "outreach_state", None)):
+            return SendResult(ok=False, error="Czech outreach forbids Microsoft transport")
         if headers:  # Graph sets its own; carries_headers is False
             return SendResult(ok=False, error="Microsoft 365 can't add custom headers")
         try:
@@ -352,7 +355,7 @@ class MicrosoftProvider(MailProvider):
         later page: the heartbeat then holds sends, because an unread reply
         can't have stopped its follow-ups. Never returns a partial inbox."""
         me = await self._check_identity()
-        since = (datetime.now(timezone.utc) - timedelta(days=REPLY_WINDOW_DAYS))
+        since = (datetime.now(UTC) - timedelta(days=REPLY_WINDOW_DAYS))
         url = str(httpx.URL(f"{GRAPH}{INBOX_MESSAGES}", params={
             "$filter": f"receivedDateTime ge {since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
             "$orderby": "receivedDateTime desc",
@@ -409,11 +412,24 @@ class MicrosoftProvider(MailProvider):
         msg_id = text(item.get("id"), "id")
         if not msg_id:
             raise GraphError("malformed inbox message: no id")
+        has_attachments = item.get("hasAttachments", False)
+        if not isinstance(has_attachments, bool):
+            raise GraphError("malformed inbox message: hasAttachments is not a boolean")
         sender = obj(obj(item.get("from"), "from").get("emailAddress"), "from.emailAddress")
         from_email = text(sender.get("address"), "sender address").strip().lower()
         if not from_email:
             return None
         subject = text(item.get("subject"), "subject")
+        raw_recipients = item.get("toRecipients") or []
+        if not isinstance(raw_recipients, list):
+            raise GraphError("malformed inbox message: toRecipients is not a list")
+        recipients = []
+        for recipient in raw_recipients:
+            recipient = obj(recipient, "toRecipient")
+            email_address = obj(recipient.get("emailAddress"), "toRecipient.emailAddress")
+            address = text(email_address.get("address"), "toRecipient.address").strip()
+            if address:
+                recipients.append(address)
         raw_headers = item.get("internetMessageHeaders") or []
         if not isinstance(raw_headers, list):
             raise GraphError("malformed inbox message: internetMessageHeaders is not a list")
@@ -426,6 +442,7 @@ class MicrosoftProvider(MailProvider):
         return InboundMessage(
             provider_id=msg_id,
             from_email=from_email,
+            to_email=", ".join(recipients),
             subject=subject,
             body=body[:5000],
             message_id=text(item.get("internetMessageId"), "internetMessageId"),
@@ -434,6 +451,7 @@ class MicrosoftProvider(MailProvider):
             thread_ref=msg_id,
             date=text(item.get("receivedDateTime"), "receivedDateTime"),
             is_bounce=looks_like_bounce(from_email, subject),
+            has_attachments=has_attachments,
             headers=headers,
         )
 

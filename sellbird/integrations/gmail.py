@@ -22,12 +22,10 @@ import time
 import webbrowser
 from collections.abc import Callable
 from email.message import EmailMessage, Message
-from email.utils import formataddr, parseaddr
+from email.utils import formataddr, getaddresses, parseaddr
 
 import httpx
 
-from sellbird.paths import PROJECT_ROOT
-from sellbird.workspace_home import current_home
 from sellbird.integrations.mail_provider import (
     InboundMessage,
     MailIdentity,
@@ -40,6 +38,8 @@ from sellbird.integrations.mail_provider import (
     save_if_signed_in_as,
 )
 from sellbird.integrations.signature import SignatureError, load_signature, set_body
+from sellbird.paths import PROJECT_ROOT
+from sellbird.workspace_home import current_home
 
 logger = logging.getLogger("sellbird.gmail")
 
@@ -243,6 +243,9 @@ class GmailProvider(MailProvider):
         in_reply_to: str = "",
         headers=(),
     ) -> SendResult:
+        from sellbird import outreach
+        if await outreach.transport_required(self.config, getattr(self, "outreach_state", None)):
+            return SendResult(ok=False, error="Czech outreach forbids Gmail transport")
         try:
             sig = load_signature(self.config)
         except SignatureError as e:
@@ -277,7 +280,7 @@ class GmailProvider(MailProvider):
                     "GET", f"/messages/{gmail_id}",
                     params={"format": "metadata", "metadataHeaders": "Message-ID"},
                 )
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 # Sending already succeeded; optional metadata cannot undo it.
                 logger.warning("Gmail sent message metadata could not be read")
                 meta = None
@@ -355,7 +358,7 @@ class GmailProvider(MailProvider):
         whole week again)."""
         try:
             profile = await self._request("GET", "/profile")
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(f"Gmail: couldn't read the history marker: {e}")
             return None
         marker = profile.get("historyId") if isinstance(profile, dict) else None
@@ -499,9 +502,12 @@ class GmailProvider(MailProvider):
             return None
         subject = headers.get("subject", "")
         body = GmailProvider._extract_text(payload) or data.get("snippet", "")
+        recipients = ", ".join(
+            address for _, address in getaddresses([headers.get("to", "")]) if address)
         return InboundMessage(
             provider_id=data.get("id", ""),
             from_email=from_email,
+            to_email=recipients,
             subject=subject,
             body=body[:5000],
             message_id=headers.get("message-id", ""),
@@ -509,7 +515,22 @@ class GmailProvider(MailProvider):
             thread_ref=data.get("threadId", ""),
             date=headers.get("date", ""),
             is_bounce=looks_like_bounce(from_email, subject),
+            has_attachments=GmailProvider._has_attachments(payload),
             headers=headers,
+        )
+
+    @staticmethod
+    def _has_attachments(payload: dict) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        body = payload.get("body")
+        if payload.get("filename") or (
+            isinstance(body, dict) and body.get("attachmentId")
+        ):
+            return True
+        parts = payload.get("parts")
+        return isinstance(parts, list) and any(
+            GmailProvider._has_attachments(part) for part in parts
         )
 
     @staticmethod
@@ -521,7 +542,7 @@ class GmailProvider(MailProvider):
                 return ""
             try:
                 raw = base64.urlsafe_b64decode(data + "===")
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 return ""
             # Finding the charset must never cost the text: odd headers mean
             # UTF-8, as before, not an empty body (an unsubscribe in it would
@@ -536,7 +557,7 @@ class GmailProvider(MailProvider):
                         mime["Content-Type"] = header["value"]
                         charset = mime.get_content_charset() or "utf-8"
                         break
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 charset = "utf-8"
             try:
                 # A sender picks the label. Codecs that aren't mail charsets

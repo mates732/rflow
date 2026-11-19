@@ -28,6 +28,32 @@ def redact(text: str) -> str:
     return _SECRET_PARAM.sub(lambda m: m.group(1) + MASK, text)
 
 
+_BEARER = re.compile(r"\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+_SECRET_ASSIGNMENT = re.compile(
+    r"\b([A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_]*)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)",
+    re.IGNORECASE,
+)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_LONG_OPAQUE = re.compile(r"\b[A-Za-z0-9_+/=-]{32,}\b")
+_HOME_PATH = re.compile(r"/(?:Users|home)/[^/\s'\"]+")
+
+
+def sanitize_error(text: str, limit: int = 200) -> str:
+    """Exception text that is safe to show in the dashboard or the activity log.
+
+    Masks credentials, bearer tokens, email addresses, long opaque strings and
+    home-directory names, and keeps it to one bounded line."""
+    cleaned = redact(str(text or ""))
+    cleaned = _BEARER.sub(lambda m: m.group(1) + " " + MASK, cleaned)
+    cleaned = _SECRET_ASSIGNMENT.sub(lambda m: m.group(1) + m.group(2) + MASK, cleaned)
+    cleaned = _EMAIL.sub("[email]", cleaned)
+    cleaned = _LONG_OPAQUE.sub(MASK, cleaned)
+    cleaned = _HOME_PATH.sub("~", cleaned)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:limit]
+
+
 def quiet_http_loggers() -> None:
     for name in NOISY_HTTP_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
@@ -39,7 +65,7 @@ class RedactSecrets(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             message = record.getMessage()
-        except Exception:
+        except (ValueError, TypeError, OSError):
             return True  # a broken record is logging's problem, not ours
         cleaned = redact(message)
         if cleaned != message:

@@ -5,26 +5,32 @@ Sellbird staged before, during or after that (the Writer's personal draft, the
 Sender's template staging, a mailbox connected later) must not go out.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from sellbird.state import MANUAL_SEND_KEY
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_campaign, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_campaign,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 
 def _now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 async def _approved(state, pid, step, campaign_id="c1"):
-    await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="hello there",
         body="A short, plain note. Question?", send_at=_now_iso(),
-        status="approved", campaign_id=campaign_id, step=step,
+        status="pending_review", campaign_id=campaign_id, step=step,
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
 
 
 @pytest.mark.asyncio
@@ -52,6 +58,9 @@ async def test_drain_never_sends_a_first_email_to_someone_already_contacted(stat
 
 @pytest.mark.asyncio
 async def test_follow_ups_to_someone_sellbird_contacted_still_go(state):
+    from sellbird.operator_center import set_automation
+
+    await set_automation(state, "follow_up_automation", True)
     pid = await seed_prospect(state, status="contacted")
     await _approved(state, pid, step=2)
     provider = FakeProvider()
@@ -80,13 +89,15 @@ async def test_restore_reschedules_from_now_keeping_the_gaps(state):
     pid = await seed_prospect(state, status="queued")
     old = datetime(2026, 1, 1)
     for step, days in ((1, 0), (2, 3)):
-        await state.add_outbox_item(
+        item_id = await state.add_outbox_item(
             prospect_id=pid, to_email="jane@acme.com", subject="s", body="b",
-            send_at=(old + timedelta(days=days)).isoformat(), status="approved",
+            send_at=(old + timedelta(days=days)).isoformat(), status="pending_review",
             campaign_id="c1", step=step)
+        assert item_id
+        assert await state.approve_outbox(item_id) == 1
     await state.cancel_pending_outbox_for_prospect(pid, reason="sent_by_hand")
     assert await state.restore_hand_cancelled_outbox(pid, reason="sent_by_hand") == 2
     items = sorted(await state.get_outbox(status="pending_review"), key=lambda i: i["step"])
     first, second = (datetime.fromisoformat(i["send_at"]) for i in items)
-    assert first >= datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1)
+    assert first >= datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
     assert second - first == timedelta(days=3)

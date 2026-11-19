@@ -57,7 +57,7 @@ async def test_legacy_campaign_autopilot_is_still_available(state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("require_approval", [True, False])
-async def test_legacy_replies_respect_approval_and_record_inbound_messages(state, require_approval):
+async def test_legacy_replies_are_handed_to_a_human(state, require_approval):
     pid = await state.add_prospect(Prospect(first_name="Jane", last_name="Doe", company="Acme",
                                           title="Owner", email="jane@acme.test"))
     handler = Handler(None, state, legacy_config(require_approval), EnvConfig())
@@ -65,12 +65,40 @@ async def test_legacy_replies_respect_approval_and_record_inbound_messages(state
     handler._classify_intent = AsyncMock(return_value="question")
     handler._generate_response = AsyncMock(return_value="Happy to help.")
     await handler._process_reply("jane@acme.test", "What does it cost?", "reply-id")
-    if require_approval:
-        handler.instantly.send_reply.assert_not_awaited()
-        [convo] = await state.get_conversations_by_status("needs_human")
-        assert convo.prospect_id == pid and convo.thread[-1].content == "What does it cost?"
-    else:
-        handler.instantly.send_reply.assert_awaited_once_with("reply-id", "Happy to help.")
+    handler._classify_intent.assert_not_awaited()
+    handler._generate_response.assert_not_awaited()
+    handler.instantly.send_reply.assert_not_awaited()
+    [convo] = await state.get_conversations_by_status("needs_human")
+    assert convo.prospect_id == pid and convo.thread[-1].content == "What does it cost?"
+    async with state._connect() as db:
+        handoffs = await (await db.execute(
+            "SELECT details_json FROM actions WHERE action_type='sales_handoff_requested'"
+        )).fetchall()
+    assert len(handoffs) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_analysis_can_be_enabled_without_enabling_automatic_replies(state):
+    from sellbird.operator_center import update_controls
+
+    await update_controls(state, {
+        "auto_processing_enabled": True,
+        "allowed_categories": ["service_question"],
+    })
+    pid = await state.add_prospect(Prospect(first_name="Jane", last_name="Doe", company="Acme",
+                                          title="Owner", email="jane@acme.test"))
+    handler = Handler(None, state, legacy_config(False), EnvConfig())
+    handler.instantly = AsyncMock()
+    handler._classify_intent = AsyncMock(return_value="question")
+    handler._generate_response = AsyncMock(return_value="Happy to help.")
+
+    await handler._process_reply("jane@acme.test", "What does it cost?", "reply-id")
+
+    handler._classify_intent.assert_not_awaited()
+    handler._generate_response.assert_not_awaited()
+    handler.instantly.send_reply.assert_not_awaited()
+    [convo] = await state.get_conversations_by_status("needs_human")
+    assert convo.prospect_id == pid
 
 
 @pytest.mark.asyncio
@@ -170,11 +198,12 @@ async def test_training_on_a_local_url_says_why_it_was_refused():
 def test_status_still_works_when_the_config_is_invalid(tmp_path, monkeypatch, capsys):
     # `sellbird status` is what people run when something's wrong, so an
     # invalid sellbird.yaml must not crash the sending-hold check.
+    from pydantic import ValidationError
+
     import sellbird.config
     import sellbird.state
     from sellbird.cli import cmd_status
     from sellbird.config import SellbirdConfig
-    from pydantic import ValidationError
 
     def invalid():
         SellbirdConfig(channels={"email": {"max_daily_sends": "lots"}})

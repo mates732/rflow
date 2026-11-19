@@ -189,7 +189,7 @@ async def run_tick_steps(config, state, *, timeout: float = TICK_STEP_TIMEOUT_SE
         try:
             await asyncio.wait_for(step(context), timeout=timeout)
             results[name] = "ok"
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(f"Extension step {name!r} ran past {timeout:.0f}s and was stopped.")
             results[name] = "timed out"
         except (KeyboardInterrupt, asyncio.CancelledError):

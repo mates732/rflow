@@ -25,9 +25,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Callable, Mapping
 
 from sellbird.paths import HOME_ENV, PROJECT_ROOT, user_home_default
 
@@ -100,12 +100,13 @@ def tray_argv(platform: str | None = None, port: int | None = None) -> list[str]
 # ── macOS ──────────────────────────────────────────────────────────────────
 
 def render_plist(argv: list[str], path_env: str, home_env: str | None, log_path: Path,
-                 working_dir: Path | None = None) -> bytes:
+                 working_dir: Path | None = None, *, label: str = LABEL,
+                 comment: str = PLIST_COMMENT) -> bytes:
     env_vars = {"PATH": path_env}
     if home_env:
         env_vars[HOME_ENV] = home_env
     data = plistlib.dumps({
-        "Label": LABEL,
+        "Label": label,
         "ProgramArguments": list(argv),
         "RunAtLoad": True,
         # Relaunch only after a crash; a clean exit (quit from the menu) stays quit.
@@ -120,7 +121,7 @@ def render_plist(argv: list[str], path_env: str, home_env: str | None, log_path:
     })
     lines = data.split(b"\n")
     doctype = next(i for i, line in enumerate(lines) if line.startswith(b"<!DOCTYPE"))
-    lines.insert(doctype + 1, PLIST_COMMENT.encode("utf-8"))
+    lines.insert(doctype + 1, comment.encode("utf-8"))
     return b"\n".join(lines)
 
 
@@ -129,7 +130,7 @@ def is_ours_plist(data: bytes) -> bool:
         return False
     try:
         parsed = plistlib.loads(data)
-    except Exception:
+    except (ValueError, TypeError, OSError):
         return False
     return isinstance(parsed, dict) and parsed.get("Label") == LABEL
 
@@ -280,7 +281,7 @@ def _user_registry_env(name: str) -> str | None:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             value, _ = winreg.QueryValueEx(key, name)
             return str(value)
-    except Exception:
+    except (ValueError, TypeError, OSError):
         return None
 
 

@@ -5,10 +5,11 @@ the email provider to instantly, quiet hours to New York and turned the
 Precleared check off. These tests pin down what training owns.
 """
 
+from pathlib import Path
+
 import yaml
 
 from sellbird.config import SellbirdConfig
-from sellbird.paths import PROJECT_ROOT
 from sellbird.trainer import write_trained_config
 
 LEARNED = {
@@ -120,7 +121,7 @@ def test_first_training_keeps_the_template_settings(tmp_path):
     # Precleared block) carry over, and the untrained placeholder persona
     # is replaced with what training learned.
     template = tmp_path / "sellbird.yaml"
-    shipped = (PROJECT_ROOT / "sellbird.yaml").read_text()
+    shipped = (Path(__file__).parent / "fixtures" / "sellbird.yaml").read_text()
     template.write_text(shipped)
     path = tmp_path / "sellbird.local.yaml"
     out = write_trained_config(LEARNED, path)

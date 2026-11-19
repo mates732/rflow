@@ -5,11 +5,11 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-import sellbird.dashboard as dashboard
-import sellbird.integrations.gmail as gmail
+from sellbird import dashboard
+from sellbird.integrations import gmail
 from sellbird.state import MAYBE_SENT_PREFIX, StateManager
-from tests.test_outbox_native import make_sender, seed_prospect, _now_iso
 from tests.test_gmail_inbox import message
+from tests.test_outbox_native import _now_iso, make_sender, seed_prospect
 
 
 def transport_provider(monkeypatch, handler):
@@ -71,11 +71,18 @@ async def test_sender_outbox_and_dashboard_outcome(
     pid = await seed_prospect(state, email='recipient@example.invalid')
     iid = await state.add_outbox_item(
         prospect_id=pid, to_email='recipient@example.invalid', subject='Synthetic',
-        body='Hello, would this help your team?', send_at=_now_iso(), status='approved')
+        body='Hello, would this help your team?', send_at=_now_iso(),
+        status='pending_review')
+    assert iid and await state.approve_outbox(iid) == 1
     sender = make_sender(state, p)
     await sender._drain_due()
     item = await state.get_outbox_item(iid)
-    assert item['status'] == ('sent' if outcome == 'sent' else 'failed')
+    expected_status = (
+        'sent' if outcome == 'sent'
+        else 'unknown_delivery' if outcome == 'uncertain'
+        else 'failed'
+    )
+    assert item['status'] == expected_status
     assert item['error'].startswith(MAYBE_SENT_PREFIX) == (outcome == 'uncertain')
     if outcome == 'sent':
         assert item['message_id'] == '<rfc-id@example.invalid>'

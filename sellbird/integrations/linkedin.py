@@ -10,8 +10,6 @@ import json
 import logging
 import random
 from datetime import date
-from pathlib import Path
-from typing import Optional
 from urllib.parse import quote_plus
 
 logger = logging.getLogger("sellbird.linkedin")
@@ -109,14 +107,14 @@ class LinkedInAutomation:
             for _ in range(random.randint(2, 4)):
                 await self.page.mouse.wheel(0, random.randint(250, 700))
                 await asyncio.sleep(random.uniform(0.4, 1.4))
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Scroll simulation failed: {e}")
 
     async def _wait_settled(self, timeout: int = 15000):
         """Wait for network idle without crashing on busy pages."""
         try:
             await self.page.wait_for_load_state("networkidle", timeout=timeout)
-        except Exception:
+        except (ValueError, TypeError, OSError):
             # Feed-like pages never go fully idle; that's fine.
             pass
 
@@ -143,7 +141,7 @@ class LinkedInAutomation:
                 if isinstance(cookies, list):
                     await self.context.add_cookies(cookies)
                     logger.info("Loaded saved LinkedIn cookies.")
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.warning(f"Could not load saved LinkedIn cookies: {e}")
 
         self.page = await self.context.new_page()
@@ -166,12 +164,12 @@ class LinkedInAutomation:
                 cookies = await self.context.cookies()
                 self._save_cookies_sync(cookies)
                 logger.info("Saved LinkedIn cookies.")
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Could not save cookies on shutdown: {e}")
         try:
             if self.browser:
                 await self.browser.close()
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Error closing browser: {e}")
         finally:
             self.browser = None
@@ -180,7 +178,7 @@ class LinkedInAutomation:
         try:
             if self._pw:
                 await self._pw.stop()
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Error stopping Playwright: {e}")
         finally:
             self._pw = None
@@ -201,7 +199,7 @@ class LinkedInAutomation:
                 "https://www.linkedin.com/login", timeout=30000
             )
             await self._wait_settled()
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.error(f"Could not load LinkedIn login page: {e}")
             return False
 
@@ -238,7 +236,7 @@ class LinkedInAutomation:
             logger.warning(f"Login may have failed. Current URL: {self.page.url}")
             return False
 
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             # Never include credentials in logged errors.
             msg = str(e).replace(self.password, "***") if self.password else str(e)
             logger.error(f"LinkedIn login failed: {msg}")
@@ -284,7 +282,7 @@ class LinkedInAutomation:
             url = f"{search_url}&page={page_num}"
             try:
                 await self.page.goto(url, timeout=30000)
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.warning(f"Failed to load search page {page_num}: {e}")
                 break
 
@@ -314,7 +312,7 @@ class LinkedInAutomation:
                     profile = await self._extract_search_card(card)
                     if profile:
                         results.append(profile)
-                except Exception as e:
+                except (ValueError, TypeError, OSError) as e:
                     logger.debug(f"Error extracting search card: {e}")
                     continue
 
@@ -328,7 +326,7 @@ class LinkedInAutomation:
         logger.info(f"Found {len(results)} LinkedIn profiles.")
         return results
 
-    async def _extract_search_card(self, card) -> Optional[dict]:
+    async def _extract_search_card(self, card) -> dict | None:
         """Extract person info from a LinkedIn search result card."""
         # Get profile link
         link_el = await card.query_selector("a.app-aware-link")
@@ -377,7 +375,7 @@ class LinkedInAutomation:
 
     # ── Profiles ──
 
-    async def extract_profile(self, linkedin_url: str) -> Optional[dict]:
+    async def extract_profile(self, linkedin_url: str) -> dict | None:
         """Scrape a LinkedIn profile page for detailed info."""
         if not self.page:
             await self.start()
@@ -389,7 +387,7 @@ class LinkedInAutomation:
 
         try:
             await self.page.goto(linkedin_url, timeout=30000)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(f"Failed to load profile {linkedin_url}: {e}")
             return None
 
@@ -428,6 +426,6 @@ class LinkedInAutomation:
                 "linkedin_url": linkedin_url,
             }
 
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.error(f"Error extracting profile {linkedin_url}: {e}")
             return None

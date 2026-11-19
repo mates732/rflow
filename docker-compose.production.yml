@@ -1,0 +1,97 @@
+services:
+  sellbird:
+    build:
+      context: .
+    image: sellbird:rflow-production
+    entrypoint: ["python", "/usr/local/bin/rflow-entrypoint.py"]
+    command: ["python", "-m", "sellbird.cli", "dashboard"]
+    # Share the Linux host network so the reverse proxy can reach the
+    # dashboard's intentionally loopback-only listener.
+    network_mode: host
+    environment:
+      SELLBIRD_ENV: production
+      SELLBIRD_HOME: /app
+    user: "1000:1000"
+    volumes:
+      - dashboard-state:/app/data
+      - claude-auth:/home/sellbird/.claude
+      - type: bind
+        source: ${RFLOW_CONFIG_FILE:-/etc/rflow/sellbird.yaml}
+        target: /app/sellbird.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - sellbird-env
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5555/healthz', timeout=5).read()"
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      RFLOW_DOMAIN: ${RFLOW_DOMAIN:?Set RFLOW_DOMAIN in the deployment env file}
+    network_mode: host
+    volumes:
+      - ./deploy/rflow/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      sellbird:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  dashboard-state:
+  claude-auth:
+  caddy-data:
+  caddy-config:
+
+secrets:
+  sellbird-env:
+    file: ${RFLOW_SECRETS_DIR:-/etc/rflow/secrets}/sellbird.env
+

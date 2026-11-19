@@ -4,7 +4,7 @@ read-only deliverability checks.
 Based on community PR #18 by Tariz Shahid.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -13,10 +13,12 @@ import pytest
 
 from sellbird import deliverability as d
 from sellbird.config import EmailChannelConfig, WarmupConfig
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_sender, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_sender,
+    seed_prospect,
+    state,  # noqa: F401
 )
-
 
 # ── The ramp ──
 
@@ -27,7 +29,7 @@ def test_no_start_date_means_no_ramp():
 
 def test_ramp_holds_then_climbs_to_ceiling():
     w = WarmupConfig(start_date="2026-10-01", min_days=14, start_sends=5, daily_increase=3)
-    cap = lambda day: w.daily_cap(30, date(2026, 10, day))  # noqa: E731
+    cap = lambda day: w.daily_cap(30, date(2026, 10, day))
     assert [cap(1), cap(14)] == [0, 0]          # warming only
     assert [cap(15), cap(16), cap(20)] == [5, 8, 20]
     assert cap(31) == 30                         # never above max_daily_sends
@@ -42,14 +44,17 @@ def test_bad_or_blank_settings():
 
 
 def _now_iso(**delta):
-    return (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(**delta)).isoformat()
+    return (datetime.now(UTC).replace(tzinfo=None) + timedelta(**delta)).isoformat()
 
 
 async def _approved(state, pid, kind, step=1, campaign="c1"):
-    await state.add_outbox_item(
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com",
         subject="hello there", body="A short, plain note. Question?", send_at=_now_iso(),
-        status="approved", campaign_id=campaign if kind == "sequence" else "", step=step, kind=kind)
+        status="pending_review", campaign_id=campaign if kind == "sequence" else "", step=step, kind=kind)
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 def _ramped_sender(state, provider, monkeypatch, days_in, **ramp):
@@ -66,9 +71,11 @@ async def test_while_warming_cold_email_waits_but_replies_go(state, monkeypatch)
     cold = await seed_prospect(state, email="jane@acme.com", status="queued")
     await _approved(state, cold, "sequence")
     warm = await seed_prospect(state, email="bob@acme.com", status="replied")
-    await state.add_outbox_item(
+    reply_id = await state.add_outbox_item(
         prospect_id=warm, to_email="bob@acme.com", subject="Re: hi",
-        body="Sure, Tuesday works.", send_at=_now_iso(), status="approved", kind="reply")
+        body="Sure, Tuesday works.", send_at=_now_iso(), status="pending_review", kind="reply")
+    assert reply_id
+    assert await state.approve_outbox(reply_id) == 1
     provider = FakeProvider()
     await _ramped_sender(state, provider, monkeypatch, days_in=3, min_days=14)._drain_due()
     assert [m["to"] for m in provider.sent] == ["bob@acme.com"]
@@ -79,10 +86,12 @@ async def test_while_warming_cold_email_waits_but_replies_go(state, monkeypatch)
 async def test_after_warming_cold_email_is_capped_at_todays_ramp(state, monkeypatch):
     for n in range(4):
         pid = await seed_prospect(state, email=f"p{n}@acme.com", status="queued")
-        await state.add_outbox_item(
+        item_id = await state.add_outbox_item(
             prospect_id=pid, to_email=f"p{n}@acme.com", subject="hello there",
-            body="A short, plain note. Question?", send_at=_now_iso(), status="approved",
+            body="A short, plain note. Question?", send_at=_now_iso(), status="pending_review",
             campaign_id="c1", step=1)
+        assert item_id
+        assert await state.approve_outbox(item_id) == 1
     provider = FakeProvider()
     # Day 15 of a 14-day warmup: start_sends + one day's increase = 2.
     await _ramped_sender(state, provider, monkeypatch, days_in=15, min_days=14,

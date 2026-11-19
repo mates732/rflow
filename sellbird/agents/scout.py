@@ -30,7 +30,8 @@ import json
 import logging
 import random
 import re
-from datetime import datetime, timezone
+import sqlite3
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 import httpx
@@ -39,11 +40,18 @@ from bs4 import BeautifulSoup
 from sellbird.brain import Brain
 from sellbird.collectors import people as people_mod
 from sellbird.collectors.discover import site_name_from_html
-from sellbird.collectors.profile import _reads_like_title, fold_accents, looks_like_challenge
-from sellbird.config import SellbirdConfig, EnvConfig, live_do_not_contact
+from sellbird.collectors.profile import (
+    _reads_like_title,
+    fold_accents,
+    looks_like_challenge,
+)
+from sellbird.config import EnvConfig, SellbirdConfig, live_do_not_contact
 from sellbird.gate import do_not_contact_domain_match
 from sellbird.integrations.email_finder import (
-    DEFAULT_PATTERN, SMALL_BUSINESS_PATTERN, find_email, site_email_evidence,
+    DEFAULT_PATTERN,
+    SMALL_BUSINESS_PATTERN,
+    find_email,
+    site_email_evidence,
     verify_published_address,
 )
 from sellbird.integrations.linkedin import LinkedInAutomation
@@ -159,6 +167,9 @@ class Scout:
 
     async def run(self):
         """Main prospecting flow: find leads matching ICP."""
+        from sellbird import outreach
+        if outreach.enabled(self.config):
+            return await outreach.prospect_cycle(self.state, self.config, self.env)
         logger.info("Scout: Starting prospecting cycle...")
 
         self.skills = self.brain.load_skills_for_agent("scout")
@@ -199,7 +210,7 @@ class Scout:
         for name, strategy in strategies:
             try:
                 prospects_found += await strategy()
-            except Exception as e:
+            except (OSError, ValueError, TypeError) as e:
                 logger.warning(f"Scout: strategy '{name}' failed: {e}")
 
         await self.state.log_action(
@@ -222,7 +233,7 @@ class Scout:
         """
         try:
             entries = live_do_not_contact(self.config)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"do_not_contact list unavailable: {e}")
             return ""
         return do_not_contact_domain_match(domain, entries)
@@ -237,7 +248,7 @@ class Scout:
         logger.info(f"Scout: {domain} is on compliance.do_not_contact ({entry}); skipping.")
         try:
             await self.state.mark_prospects_checked(company["id"])
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"mark_prospects_checked failed for {domain}: {e}")
         return True
 
@@ -273,7 +284,7 @@ class Scout:
             ):
                 self._seen_prospect_keys.add(key)
                 return True
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"prospect_exists check failed: {e}")
         return False
 
@@ -337,7 +348,7 @@ class Scout:
             except (httpx.TimeoutException, httpx.TransportError) as e:
                 logger.debug(f"Fetch transport error ({url[:80]}): {e}")
                 resp = None
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.debug(f"Fetch unexpected error ({url[:80]}): {e}")
                 return None
 
@@ -375,7 +386,7 @@ class Scout:
         """Parse HTML without ever raising."""
         try:
             return BeautifulSoup(text, "html.parser")
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"HTML parse failed: {e}")
             return None
 
@@ -420,7 +431,7 @@ class Scout:
         for backend in backends:
             try:
                 results = await backend()
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.debug(f"Search backend raised: {e}")
                 results = []
             if results:
@@ -525,7 +536,7 @@ class Scout:
                     real = params.get("uddg", [])
                     if real:
                         href = real[0]
-                except Exception:
+                except (ValueError, TypeError):
                     pass
             snippet = snippet_el.get_text().strip() if snippet_el else ""
             if href.startswith("http"):
@@ -609,7 +620,9 @@ class Scout:
             return 0
 
         from sellbird.integrations.email_finder import (
-            hunter_domain_people, hunter_searches_remaining, record_hunter_search,
+            hunter_domain_people,
+            hunter_searches_remaining,
+            record_hunter_search,
         )
 
         remaining = await hunter_searches_remaining(self.state)
@@ -619,7 +632,7 @@ class Scout:
         batch_size = min(remaining, HUNTER_DOMAINS_PER_CYCLE)
         try:
             companies = await self.state.companies_needing_prospects(limit=batch_size)
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"companies_needing_prospects failed: {e}")
             return 0
         if not companies:
@@ -642,7 +655,7 @@ class Scout:
             people = await hunter_domain_people(domain, api_key)
             try:
                 await self.state.mark_prospects_checked(company["id"])
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.debug(f"mark_prospects_checked failed for {domain}: {e}")
 
             for person in people or []:
@@ -709,7 +722,7 @@ class Scout:
             companies = await self.state.companies_needing_prospects(
                 limit=MAX_COMPANIES_PER_CYCLE
             )
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"companies_needing_prospects failed: {e}")
             return 0
 
@@ -740,7 +753,7 @@ class Scout:
             # every cycle forever.
             try:
                 await self.state.mark_prospects_checked(company["id"])
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.debug(f"mark_prospects_checked failed for {domain}: {e}")
 
             for prospect in contacts:
@@ -778,7 +791,7 @@ class Scout:
                         profiles = await linkedin.search_people(
                             keywords=keywords, max_results=10
                         )
-                    except Exception as e:
+                    except (ValueError, TypeError, OSError) as e:
                         logger.debug(f"LinkedIn search failed for '{keywords}': {e}")
                         continue
 
@@ -797,7 +810,7 @@ class Scout:
                         if company_name:
                             try:
                                 domain = await self._guess_domain(company_name)
-                            except Exception:
+                            except (ValueError, TypeError):
                                 domain = ""
                             if domain:
                                 company_id = await self._ensure_company(
@@ -850,7 +863,7 @@ class Scout:
         finally:
             try:
                 await linkedin.stop()
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.debug(f"LinkedIn stop failed: {e}")
 
     # ── Strategy 2: Web search → LinkedIn profiles ──
@@ -921,11 +934,11 @@ class Scout:
         companies = []
         try:
             companies.extend(await self._find_companies_via_search())
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Company search failed: {e}")
         try:
             companies.extend(await self._find_companies_via_directories())
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Directory discovery failed: {e}")
 
         if not companies:
@@ -974,7 +987,7 @@ class Scout:
                 signal_note = await self._enrich_company_signals(
                     company_id, domain, homepage_html=company.get("_homepage_html", "")
                 )
-            except Exception as e:
+            except (sqlite3.Error, OSError, ValueError, TypeError) as e:
                 logger.debug(f"Signal enrichment failed for {domain}: {e}")
 
             contacts = await self._contacts_from_company(
@@ -1151,7 +1164,7 @@ class Scout:
 
                 if len(companies) >= 10:
                     break
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Failed to parse directory page {url}: {e}")
 
         return companies
@@ -1165,7 +1178,7 @@ class Scout:
             found = re.findall(
                 r'\b([a-zA-Z0-9][a-zA-Z0-9-]*\.(?:com|io|co|net|org|ai))\b', snippet
             )
-        except Exception:
+        except (ValueError, TypeError):
             return []
         for d in found:
             d = d.lower()
@@ -1231,7 +1244,7 @@ class Scout:
                 default_pattern=evidence.get("default", DEFAULT_PATTERN),
                 other_people=evidence.get("people") or None,
             )
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"find_email failed for {domain}: {e}")
             return "", "invalid"
         return result.email, result.status
@@ -1287,7 +1300,7 @@ Respond ONLY with the JSON array."""
                 prompt, session_id="sellbird-scout-score",
                 agent="scout", task="score_contacts",
             )
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(f"Scout: Claude scoring errored ({e}); using heuristic scores.")
             result = None
 
@@ -1328,8 +1341,7 @@ Respond ONLY with the JSON array."""
         score += seniority_bonus.get(contact.seniority, 0)
 
         # Industry fit.
-        if contact.industry and self.config.icp.industries:
-            if any(
+        if contact.industry and self.config.icp.industries and any(
                 ind.lower() in contact.industry.lower()
                 or contact.industry.lower() in ind.lower()
                 for ind in self.config.icp.industries
@@ -1370,7 +1382,7 @@ Respond ONLY with the JSON array."""
             existing = await self.state.get_company_by_domain(domain)
             if existing:
                 return existing.id
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"get_company_by_domain failed for {domain}: {e}")
 
         company = Company(
@@ -1450,7 +1462,7 @@ Respond ONLY with the JSON array."""
                 og_desc = soup.find("meta", attrs={"property": "og:description"})
                 if og_desc and og_desc.get("content"):
                     info["description"] = self._attr_str(og_desc.get("content")).strip()[:500]
-        except Exception as e:
+        except (AttributeError, ValueError, TypeError) as e:
             logger.debug(f"Failed to parse company info for {domain}: {e}")
 
         return info
@@ -1532,11 +1544,11 @@ Respond ONLY with the JSON array."""
         site = await self._read_site(domain)
         if not site["pages"]:
             return []
-        home_url, home = site["pages"][0]
+        _home_url, home = site["pages"][0]
         site_name = site_name_from_html(home, domain)
         try:
             found = people_mod.find_people(site["pages"], domain, site_name)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"People detection failed for {domain}: {e}")
             found = []
         if not found:
@@ -1570,7 +1582,7 @@ Respond ONLY with the JSON array."""
                     source="site_address" if known else "site_address_guess",
                 )
                 logger.debug(f"Scout: learned pattern {pattern} for {key} ({confidence:.2f})")
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.debug(f"save_email_pattern failed: {e}")
 
     async def _known_small(self, domain: str) -> bool:
@@ -1588,7 +1600,7 @@ Respond ONLY with the JSON array."""
             return True
         try:
             company = await self.state.get_company_by_domain(domain)
-        except Exception:
+        except (sqlite3.Error, OSError):
             company = None
         if company is None:
             return False
@@ -1611,7 +1623,7 @@ Respond ONLY with the JSON array."""
                     ".team-member, .person, .staff, [class*='team'], "
                     "[class*='leadership'], [class*='member'], [class*='person']"
                 )
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 cards = []
             for card in cards:
                 name_el = card.select_one("h2, h3, h4, .name, [class*='name']")
@@ -1651,7 +1663,7 @@ Respond ONLY with the JSON array."""
         """Team-page scrape → ICP-matched, email-resolved, deduped prospects."""
         try:
             team_members = await self._scrape_team_page(domain)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Team scrape failed for {domain}: {e}")
             return []
 
@@ -1726,7 +1738,7 @@ Respond ONLY with the JSON array."""
             return
         try:
             confirmed = await self.state.confirmed_signal_codes()
-        except Exception:
+        except (sqlite3.Error, OSError):
             return
         if "LIKELY_OWNER" not in (confirmed or set()):
             return
@@ -1741,7 +1753,7 @@ Respond ONLY with the JSON array."""
                 "confidence": 0.9 if explicit else 0.7,
                 "evidence_url": member.get("evidence_url", ""),
             }])
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"LIKELY_OWNER observation failed for {company_id}: {e}")
 
     async def _company_uncontacted(self, company_id: str) -> bool:
@@ -1750,7 +1762,7 @@ Respond ONLY with the JSON array."""
             return False
         try:
             return not await self.state.get_contacts_for_company(company_id)
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.debug(f"Contact lookup failed for company {company_id}: {e}")
             return False
 
@@ -1770,7 +1782,7 @@ Respond ONLY with the JSON array."""
             return None
         try:
             status = await verify_published_address(email, env=self.env)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Inbox verification failed for {email}: {e}")
             status = "guess"
         prospect = Prospect(
@@ -1882,7 +1894,7 @@ Respond ONLY with the JSON array."""
             df = await asyncio.wait_for(
                 loop.run_in_executor(None, _search), timeout=120
             )
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.warning(f"Scout: job-board search failed: {e}")
             return 0
         if df is None or getattr(df, "empty", True):
@@ -1891,13 +1903,13 @@ Respond ONLY with the JSON array."""
         default_industry = (
             self.config.icp.industries[0] if self.config.icp.industries else ""
         )
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         all_contacts: list[Prospect] = []
         companies_used = 0
 
         try:
             rows = df.to_dict("records")
-        except Exception:
+        except (ValueError, TypeError, OSError):
             return 0
 
         seen_names: set[str] = set()
@@ -1912,7 +1924,7 @@ Respond ONLY with the JSON array."""
 
             try:
                 domain = await self._guess_domain(company_name)
-            except Exception:
+            except (ValueError, TypeError):
                 domain = ""
             if not self._is_candidate_domain(domain):
                 continue
@@ -1942,7 +1954,7 @@ Respond ONLY with the JSON array."""
                 await self.state.update_company_signals(
                     company_id, new_signals=[signal]
                 )
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.debug(f"update_company_signals failed: {e}")
 
             signal_note = f"Signal: hiring {job_title} (posted on job board)"
@@ -2007,10 +2019,10 @@ Respond ONLY with the JSON array."""
         signals: list[dict] = []
         try:
             hiring_roles = await self._scrape_hiring_signals(domain)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             logger.debug(f"Hiring scan failed for {domain}: {e}")
             hiring_roles = []
-        today = datetime.now(timezone.utc).date().isoformat()
+        today = datetime.now(UTC).date().isoformat()
         for role in hiring_roles:
             signals.append({"type": "hiring", "detail": role, "found_at": today})
 
@@ -2019,7 +2031,7 @@ Respond ONLY with the JSON array."""
                 await self.state.update_company_signals(
                     company_id, tech_stack=tech, new_signals=signals
                 )
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.debug(f"update_company_signals failed for {domain}: {e}")
 
         notes = []
@@ -2056,7 +2068,7 @@ Respond ONLY with the JSON array."""
             seen = set()
             try:
                 elements = soup.select("a, h2, h3, h4, li")
-            except Exception:
+            except (ValueError, TypeError, OSError):
                 elements = []
             for el in elements[:400]:
                 text = re.sub(r"\s+", " ", el.get_text()).strip()
@@ -2084,8 +2096,7 @@ Respond ONLY with the JSON array."""
         name = company_name.lower().strip()
         for suffix in [" inc", " llc", " ltd", " corp", " co", " group",
                        " incorporated", " limited", " company"]:
-            if name.endswith(suffix):
-                name = name[: -len(suffix)]
+            name = name.removesuffix(suffix)
         name = re.sub(r"[^a-z0-9]", "", name)
         if not name:
             return ""
@@ -2113,7 +2124,7 @@ Respond ONLY with the JSON array."""
             host = re.sub(r"^www\.", "", host.lower())
             if "." in host and len(host) > 3:
                 return host
-        except Exception:
+        except (ValueError, TypeError):
             pass
         return ""
 

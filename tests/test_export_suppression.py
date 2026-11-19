@@ -95,7 +95,8 @@ async def test_export_does_not_drop_legacy_null_pipeline_status(state):
     (["--all"], {"New", "Catchall", "Contacted", "Guess", "Optout", "OptoutCatchall"}),
 ])
 def test_cli_export_respects_suppression_and_raw_mode(tmp_path, monkeypatch, all_flag, expected):
-    from sellbird import cli, state as state_module
+    from sellbird import cli
+    from sellbird import state as state_module
 
     state = asyncio.run(_seed_state(tmp_path))
     # Redirect only the CLI's default database selection to real temporary state.

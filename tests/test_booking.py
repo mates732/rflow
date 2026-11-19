@@ -9,7 +9,7 @@ The clock is pinned, so the dates are stable in every time zone the tests
 run in.
 """
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -25,7 +25,7 @@ from tests.test_outbox_native import Cfg, Env
 from tests.test_prompt_injection import RecordingBrain
 
 # A Monday afternoon, so "tomorrow" is unambiguous.
-NOW = datetime(2026, 11, 2, 14, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 11, 2, 14, 0, tzinfo=UTC)
 
 
 def _cfg(**offer) -> SimpleNamespace:
@@ -85,7 +85,7 @@ def test_suggested_times_start_after_today_and_skip_the_weekend():
 
 
 def test_a_friday_only_offers_the_next_week():
-    friday = datetime(2026, 11, 6, 14, 0, tzinfo=timezone.utc)
+    friday = datetime(2026, 11, 6, 14, 0, tzinfo=UTC)
     text = booking_instruction(_cfg(booking_method="suggest_times"), friday)
     assert "Monday, November 9" in text
     assert "Saturday" not in text and "Sunday" not in text
@@ -101,7 +101,7 @@ def test_the_window_hours_bound_the_suggested_times():
 
 def test_the_recipients_zone_moves_the_date():
     """23:30 UTC is already Tuesday in Tokyo, so tomorrow is Wednesday."""
-    late = datetime(2026, 11, 2, 23, 30, tzinfo=timezone.utc)
+    late = datetime(2026, 11, 2, 23, 30, tzinfo=UTC)
     text = booking_instruction(_cfg(booking_method="suggest_times"), late, "Asia/Tokyo")
     assert "Wednesday, November 4" in text
     assert "Asia/Tokyo" in text
@@ -111,7 +111,7 @@ def test_the_recipients_zone_moves_the_date():
 def test_without_a_zone_the_operator_clock_decides_but_no_zone_is_named():
     # 02:00 UTC Tuesday is still Monday evening in New York, so tomorrow is
     # Tuesday there.
-    late = datetime(2026, 11, 3, 2, 0, tzinfo=timezone.utc)
+    late = datetime(2026, 11, 3, 2, 0, tzinfo=UTC)
     text = booking_instruction(_cfg(booking_method="suggest_times"), late, "")
     assert "Tuesday, November 3" in text
     assert "America/New_York" not in text
@@ -201,6 +201,16 @@ async def _prospect(state):
     return await state.get_prospect(pid)
 
 
+async def _approve_booking_fact(state, content):
+    entry_id = await state.save_knowledge_entry(
+        "", "Reply context", "general_information", content,
+        source_ref="Operator-confirmed test fixture",
+    )
+    assert await state.review_knowledge_entry(
+        entry_id, "approved", verification_status="operator_verified",
+    )
+
+
 def _convo(prospect, stage="engaged"):
     return Conversation(
         id="c", prospect_id=prospect.id, stage=stage,
@@ -212,6 +222,7 @@ def _convo(prospect, stage="engaged"):
 async def test_an_interested_reply_gets_the_configured_booking_link(state):
     handler, brain = await _handler(state)
     prospect = await _prospect(state)
+    await _approve_booking_fact(state, "Let's talk.")
     await handler._generate_response(
         "interested", "Let's talk.", prospect, _convo(prospect),
     )
@@ -225,6 +236,7 @@ async def test_an_interested_reply_gets_the_configured_booking_link(state):
 async def test_a_question_does_not_get_a_pitch(state):
     handler, brain = await _handler(state)
     prospect = await _prospect(state)
+    await _approve_booking_fact(state, "The cost requires a human quote.")
     await handler._generate_response(
         "question", "What does it cost?", prospect, _convo(prospect, stage="engaged"),
     )
@@ -237,6 +249,7 @@ async def test_a_question_does_not_get_a_pitch(state):
 async def test_a_closing_thread_gets_the_next_step_whatever_the_intent(state):
     handler, brain = await _handler(state)
     prospect = await _prospect(state)
+    await _approve_booking_fact(state, "Send the approved details.")
     await handler._generate_response(
         "question", "Send the details.", prospect, _convo(prospect, stage="closing"),
     )

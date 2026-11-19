@@ -7,11 +7,14 @@
   </a>
 </p>
 
-<p align="center"><strong>The open-source outreach platform that runs on your Claude or ChatGPT plan.</strong></p>
+<p align="center"><strong>R Flow is an open-source, operator-controlled sales operations app.</strong></p>
 
 <p align="center">
-Sellbird finds companies that need what you sell, finds the person who decides, checks their email address, writes each one a personal cold email, sends it and handles the replies.
-It runs on your own machine, and by default nothing goes out until you approve it.
+R Flow brings acquisition, company and contact research, Inbox, Claude-assisted
+analysis, knowledge, and Outbox review into one local application. Operators
+start each operation explicitly; there is no Sellbird heartbeat or background
+acquisition loop. Email sending remains behind the existing eligibility,
+suppression, technical, and human-approval controls.
 </p>
 
 <p align="center">
@@ -33,7 +36,8 @@ It runs on your own machine, and by default nothing goes out until you approve i
 
 ## What it does
 
-Sellbird is a pipeline you can run end to end, or stop at any step.
+R Flow preserves Sellbird's existing prospecting and communication modules as
+operator-started workflows. Use only the steps you need:
 
 | | What happens | More |
 |---|---|---|
@@ -42,28 +46,17 @@ Sellbird is a pipeline you can run end to end, or stop at any step.
 | **Find who decides** | Finds the owner or manager named on the company's own pages, two people per company at most. | [Enrich](docs/signals-and-pipeline.md#3-enrich--who-decides) |
 | **Check the address** | Learns the company's email pattern and verifies one address. Every address is marked verified, risky, guess or invalid, and only deliverable ones are ever sent to. | [Verify](docs/signals-and-pipeline.md#4-verify--can-you-reach-them) |
 | **Write and send** | Writes a short sequence for each person from what it found, then sends from your Gmail, Microsoft 365 or SMTP mailbox inside your daily limit and their office hours. | [Sending](docs/approval-and-sending.md) |
-| **Handle replies** | Reads every reply, drafts an answer, sets auto-replies aside, honours opt-outs at once, and hands you anything it shouldn't answer alone. | [Dashboard](docs/dashboard.md) |
+| **Handle replies** | Reads replies into the local Inbox, honours opt-outs at once, and keeps Claude analysis and automatic replies behind separate off-by-default controls. Drafts wait in the Outbox. | [Inbox and Claude email operations](docs/email-operations.md) |
 
-Only want the list? Stop after verifying and run `sellbird export` for a sequencer-ready CSV of everything it found.
-
-```
-$ sellbird run
-
-============================================================
-Sellbird is online.
-============================================================
-Checking pipeline state...
-Decision: write_campaign (3 new prospects with no drafts)
-  handler   → Elena Park, Harbor Dental Studio     interested, answer drafted
-  handler   → Priya Nair, Highline Roofing         objection, answer drafted
-  writer    → 2-email sequence: Phoenix HVAC hiring a dispatcher
-  outbox    → 5 emails waiting for your approval
-Cycle complete. Sleeping for 15 minutes.
-```
+Research, profile, and draft generation can be started from **Acquisition**;
+they do not send email. Inbox synchronization, message analysis, reply
+drafting, and sending are separate actions with separate operator controls.
+Use `sellbird export` if you only need a CSV of the existing prospect data.
 
 ## No model API bill
 
-Sellbird thinks through the Claude Code CLI on your Claude Pro or Max plan, or through Codex on a ChatGPT plan. There's no API key and no per-token billing, and Sellbird throttles itself to leave room for your own work.
+When an operator requests analysis or draft generation, R Flow can use the
+Claude Code CLI or Codex CLI subscription. There is no background model loop.
 
 | | |
 |---|---|
@@ -73,7 +66,8 @@ Sellbird thinks through the Claude Code CLI on your Claude Pro or Max plan, or t
 | Writing and sending | your subscription and a mailbox (about $7 a month for Google Workspace) |
 | Prospecting tools | **None.** No Apollo, ZoomInfo, Clearbit or Clay. |
 
-How the loop, the budget and the isolation work: [How Sellbird works](docs/how-it-works.md).
+How on-demand operations, budgets, and model isolation work:
+[How R Flow works](docs/how-it-works.md).
 
 ## Quick start
 
@@ -112,12 +106,19 @@ sellbird signals --confirm free
 # 5. Find businesses. The default source is free and needs no account.
 sellbird discover
 
-# 6. Open the dashboard and start the loop.
+# 6. Open the dashboard. Start individual work from its controls.
 sellbird dashboard          # prints a private link to http://127.0.0.1:5555
-sellbird run
 ```
 
 On Linux you can also [run it with Docker](docs/docker.md).
+
+### R Flow macOS desktop app
+
+R Flow is the standalone local operations app around the existing Sellbird
+Python package and SQLite database. It starts the dashboard only. Build the
+local Apple Silicon `.dmg` with
+`bash desktop/macos/build-dmg.sh`; see [the macOS app guide](docs/macos-app.md)
+for requirements, installation, signing limitations, and data behavior.
 
 ## Nothing sends without you
 
@@ -166,13 +167,15 @@ database, the logs and the dashboard token.
 
 | Guide | What's in it |
 |---|---|
-| [How Sellbird works](docs/how-it-works.md) | The heartbeat loop, the subscription budget, project structure and the ideas behind it |
-| [Signals and the prospecting pipeline](docs/signals-and-pipeline.md) | The 29 signals, cohorts, and the discover, profile, enrich and verify stages |
+| [How R Flow works](docs/how-it-works.md) | On-demand workflows, permissions, project structure, and model isolation |
+| [Signals and the prospecting pipeline](docs/signals-and-pipeline.md) | The 30 signals, cohorts, and the discover, profile, enrich and verify stages |
 | [Skills and sub-agents](docs/skills-and-agents.md) | The editable sales playbooks and which agent uses which |
 | [Approval and sending](docs/approval-and-sending.md) | The Outbox, autopilot, office hours and email signatures |
+| [Inbox and Claude email operations](docs/email-operations.md) | Native mailbox sync, safety processing, Claude controls and approved knowledge |
+| [Czech evidence-only outreach](docs/czech-outreach.md) | Opt-in Prague outreach with published-email evidence, legal authorization and fail-closed SMTP sending |
 | [The dashboard and the data](docs/dashboard.md) | Every screen, how sign-in works, and how the data is stored |
 | [Configuration and commands](docs/configuration.md) | `.env`, `sellbird.yaml` and every command |
-| [Extensions](docs/extensions.md) | Adding routes, heartbeat steps and commands from a separate package |
+| [Extensions](docs/extensions.md) | Adding dashboard routes and explicit commands from a separate package |
 | [Using a ChatGPT plan (Codex)](docs/codex.md) | Running on Codex instead of Claude |
 | [Legal and deliverability](docs/deliverability.md) | The rules you're sending under, and warmup |
 | [Microsoft 365](docs/microsoft365.md) · [Precleared](docs/precleared.md) | Provider setup guides |

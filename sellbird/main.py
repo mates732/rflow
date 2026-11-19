@@ -1,25 +1,28 @@
-"""Sellbird's main heartbeat loop."""
+"""Dormant legacy heartbeat logic; R Flow starts only its local dashboard."""
 
 import asyncio
 import logging
-import signal
-import sys
+import sqlite3
 from datetime import datetime, time, timedelta
 
 import pytz
 
+from sellbird.ai_cost_control import CostControlManager
 from sellbird.brain import Brain
-from sellbird.extensions import run_tick_steps
-from sellbird.sending_mode import sync_sending_mode
 from sellbird.config import (
-    ConfigError, load_config, load_env, SellbirdConfig, legacy_sending_held, sending_notice,
-    compliance_notice, send_window_of,
+    ConfigError,
+    SellbirdConfig,
+    compliance_notice,
+    legacy_sending_held,
+    load_config,
+    load_env,
+    send_window_of,
+    sending_notice,
 )
+from sellbird.extensions import run_tick_steps
 from sellbird.integrations.mail_provider import NATIVE_PROVIDERS
-from sellbird.pidfile import (
-    LOCK_FILE, hold_loop_lock, read_pid, release_loop_lock, remove_pid_file, write_pid_file,
-)
 from sellbird.pipeline import run_profile_stage
+from sellbird.sending_mode import sync_sending_mode
 from sellbird.state import StateManager
 
 logging.basicConfig(
@@ -220,7 +223,7 @@ async def _run_agents(tasks: list) -> dict:
             asyncio.gather(*[t[1] for t in tasks], return_exceptions=True),
             timeout=CYCLE_TIMEOUT_SECONDS,
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         logger.error(
             f"Cycle timed out after {CYCLE_TIMEOUT_SECONDS}s with "
             f"{[t[0] for t in tasks]} still running — cancelled, "
@@ -245,7 +248,7 @@ async def _interruptible_sleep(seconds: float, stop_event: asyncio.Event) -> boo
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=seconds)
         return True
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
 
 
@@ -268,11 +271,11 @@ async def record_send_phase(state, held_reason: str):
             await state.note_sends_held(held_reason)
         else:
             await state.clear_sends_held()
-    except Exception as e:
+    except (sqlite3.Error, OSError) as e:
         logger.warning(f"Couldn't record the send hold: {e}")
 
 
-async def heartbeat(stop_event: asyncio.Event | None = None):
+async def heartbeat(stop_event: asyncio.Event | None = None, *, daily_only: bool = False):
     """Sellbird's main loop. Wakes up, decides, acts, sleeps. Repeat."""
     if stop_event is None:
         stop_event = asyncio.Event()
@@ -291,6 +294,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     env = load_env()
     state = StateManager()
     brain = Brain(state, config.brain)
+    brain.budget_manager = CostControlManager(state)
     logger.info(
         f"Thinking with {brain.provider_label}"
         + (f" ({brain.model})" if brain.model else "")
@@ -303,14 +307,15 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             logger.warning("=" * 60)
 
     await state.init_db()
+    await state.bind_outreach_policy(config)
     logger.info("Database initialized.")
 
     # Import agents here to avoid circular imports
-    from sellbird.agents.scout import Scout
-    from sellbird.agents.writer import Writer
-    from sellbird.agents.sender import Sender
-    from sellbird.agents.handler import Handler
     from sellbird.agents.analyst import Analyst
+    from sellbird.agents.handler import Handler
+    from sellbird.agents.scout import Scout
+    from sellbird.agents.sender import Sender
+    from sellbird.agents.writer import Writer
 
     scout = Scout(brain, state, config, env)
     writer = Writer(brain, state, config, env)
@@ -321,12 +326,34 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     interval = config.usage.heartbeat_interval_minutes * 60
     max_calls = max(int(200 * (config.usage.max_daily_claude_percent / 100)), 1)
     consecutive_errors = 0
+    daily_mode = daily_only or config.daily_workflow.enabled
 
     while not stop_event.is_set():
         try:
             # 0. Approval or autopilot, as the config file says now: the
             # dashboard can switch it while Sellbird runs.
             await sync_sending_mode(config, state)
+            from sellbird.operator_center import automation_allowed, automation_status
+            operator_status = await automation_status(state)
+            if operator_status["pause_all"]:
+                logger.warning("Operator Pause All is active; only suppression safety processing will run.")
+                await handler.run(safety_only=True)
+                if await _interruptible_sleep(interval, stop_event):
+                    break
+                continue
+
+            # Opt-in daily mode replaces, rather than races, the legacy Scout/Writer cycle.
+            from sellbird.config import load_config as reload_daily_config
+            current = reload_daily_config(config._source_path) if config._source_path else config
+            daily_mode = daily_mode or current.daily_workflow.enabled
+            if daily_mode:
+                if current.brain != config.brain:
+                    raise ConfigError("Restart Sellbird after changing the daily workflow brain configuration")
+                from sellbird.daily import DailyWorkflow
+                await DailyWorkflow(state, current, env, brain).tick()
+                if await _interruptible_sleep(interval, stop_event):
+                    break
+                continue
 
             # 1. Check quiet hours. With send windows in recipients' own time
             # zones, quiet hours only stop prospecting and writing: a cycle
@@ -404,6 +431,17 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                 summary = await state.get_state_summary()
                 action = await decide_next_action(brain, state, config, summary=summary)
 
+            can_discover = await automation_allowed(state, "lead_discovery")
+            can_draft = await automation_allowed(state, "email_draft_generation")
+            can_send = await automation_allowed(state, "outbound_email_sending")
+            if action == "prospect" and not can_discover:
+                action = "idle"
+            elif action == "write_campaign" and not can_draft:
+                action = "prospect" if can_discover else "idle"
+            elif action == "send_campaign" and not can_send:
+                action = ("write_campaign" if can_draft and _new_counts(summary)[1]
+                          else "prospect" if can_discover else "idle")
+
             # 5. Execute — run independent agents in parallel where possible
             # Handler is always safe to run alongside other agents
             tasks = []
@@ -412,7 +450,12 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
                                + summary.get("auto_reply_handoffs", 0)) > 0
 
             if action == "prospect":
-                tasks.append(("prospect", scout.run()))
+                if can_discover and await automation_allowed(state, "website_profiling"):
+                    tasks.append(("prospect", scout.run()))
+                elif can_discover:
+                    from sellbird.pipeline import run_prospecting
+                    tasks.append(("prospect", run_prospecting(
+                        state, config, provider="osm", max_spend=0, profile=False)))
                 # Analyst is cheap (no Claude calls) — keep analytics fresh
                 tasks.append(("analyze", analyst.run()))
             elif action == "write_campaign":
@@ -427,18 +470,20 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # read every cycle too; any provider is read while a conversation
             # is open.
             send_tasks = []
-            if action == "send_campaign":
+            if can_send and action == "send_campaign":
                 send_tasks.append(("send_campaign", sender.run))
-            elif sender.is_native:
+            elif can_send and sender.is_native:
                 send_tasks.append(("send_outbox", sender.run))
             if sender.is_native or has_open_convos:
                 tasks.append(("handle_replies", handler.run()))
 
-            # Profiling rides along every cycle. It is three HTTP requests per
-            # business with no model call, so it costs nothing against the
+            # Profiling rides along every cycle. Its bounded website reads
+            # have no model call, so it costs nothing against the
             # Claude budget the rest of this loop is rationing — and it is what
             # turns a name and a domain into something worth writing about.
-            if summary.get("unprofiled", 0):
+            from sellbird import outreach
+            if (summary.get("unprofiled", 0) and not outreach.enabled(config)
+                    and await automation_allowed(state, "website_profiling")):
                 tasks.append(("profile", run_profile_stage(state, limit=25, config=config)))
 
             outcomes = await _run_agents(tasks)
@@ -468,7 +513,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # 6. Log the action (best-effort; never kills the loop)
             try:
                 await state.log_action(action_type=action, agent="main")
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.warning(f"Failed to log action '{action}': {e}")
 
             # 7. Extensions' tick steps (sellbird.extensions). Each is
@@ -503,90 +548,10 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     logger.info("Sellbird shutting down. Deals don't close themselves, but I need a break.")
 
 
-def _needs_setup() -> bool:
-    """Check if Sellbird needs first-time setup."""
-    from sellbird.paths import PROJECT_ROOT
-    from sellbird.config import _find_config_file, ConfigFileNotFoundError
-
-    env_file = PROJECT_ROOT / ".env"
-
-    # If .env doesn't exist, definitely needs setup
-    if not env_file.exists():
-        return True
-
-    # sellbird.local.yaml wins over the tracked sellbird.yaml template, same
-    # resolution order the real config loader uses (see config.py).
-    try:
-        config_file = _find_config_file()
-    except ConfigFileNotFoundError:
-        return True
-
-    try:
-        import yaml
-        from sellbird.textio import read_user_text
-        config = yaml.safe_load(read_user_text(config_file))
-        if not isinstance(config, dict):
-            return True
-        company = (config.get("persona") or {}).get("company", "")
-        if company in ("Your Company", ""):
-            return True
-    except Exception:
-        return True
-
-    return False
-
-
-async def _run_with_signals():
-    """Run the heartbeat with SIGINT/SIGTERM wired to a graceful shutdown."""
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-
-    def _request_shutdown(sig_name: str):
-        if stop_event.is_set():
-            logger.info("Second shutdown signal — exiting immediately.")
-            sys.exit(1)
-        logger.info(f"Received {sig_name}. Finishing current work, then shutting down...")
-        stop_event.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _request_shutdown, sig.name)
-        except (NotImplementedError, RuntimeError):
-            # Windows / non-main-thread fallback
-            signal.signal(sig, lambda s, f: _request_shutdown(signal.Signals(s).name))
-
-    await heartbeat(stop_event)
-
-
-def main():
-    """Entry point."""
-    # Check for first-time setup
-    if _needs_setup():
-        if not sys.stdin.isatty():
-            # Started by the dashboard or a service: nobody can answer the wizard.
-            print("Sellbird isn't set up yet. Run `sellbird setup` in a terminal first.")
-            sys.exit(1)
-        print("\n  First time running Sellbird? Let's get you set up.\n")
-        from sellbird.setup import run_setup
-        asyncio.run(run_setup())
-        return
-
-    # One loop at a time: two would both drain the same Outbox. The lock
-    # also tells the dashboard the PID file names a live loop.
-    lock = hold_loop_lock(LOCK_FILE)
-    if lock is None:
-        running = read_pid()
-        print(f"Sellbird is already running{f' (pid {running})' if running else ''}. "
-              "Stop it first, from the dashboard or with Ctrl+C in its terminal.")
-        sys.exit(1)
-    write_pid_file()
-    try:
-        asyncio.run(_run_with_signals())
-    except KeyboardInterrupt:
-        logger.info("Goodbye.")
-    finally:
-        remove_pid_file()
-        release_loop_lock(lock)
+def main(*, daily_only: bool = False):
+    """Compatibility entry point that intentionally cannot start the old loop."""
+    print("R Flow has no background heartbeat. Open the dashboard and start "
+          "individual operations explicitly.")
 
 
 if __name__ == "__main__":

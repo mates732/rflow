@@ -6,6 +6,7 @@ that is nearly right instead of throwing the lead away.
 """
 
 import asyncio
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -156,7 +157,7 @@ def test_a_body_that_is_not_an_object_is_a_400_not_a_crash(client, payload):
     assert client.post(f"/api/outbox/{item_id}/edit", json=payload).status_code == 400
 
 
-def test_an_edit_is_logged_with_what_it_replaced(client):
+def test_an_edit_is_logged_with_content_digests_not_body_text(client):
     _, item_id = asyncio.run(_seed(client.db_path))
     client.post(f"/api/outbox/{item_id}/edit", json={"subject": "your portal", "body": "New text"})
     rows = asyncio.run(dash.query_db(
@@ -164,8 +165,10 @@ def test_an_edit_is_logged_with_what_it_replaced(client):
     assert len(rows) == 1
     details = json.loads(rows[0]["details_json"])
     assert details["outbox_id"] == item_id
-    assert details["old_subject"] == "your client portal"
-    assert details["old_body"] == "Hello welcome team,\n\nSam"
+    assert details["old_body_sha256"] == hashlib.sha256(
+        b"Hello welcome team,\n\nSam").hexdigest()
+    assert details["new_body_sha256"] == hashlib.sha256(b"New text").hexdigest()
+    assert "old_body" not in details and "New text" not in rows[0]["details_json"]
 
 
 def test_editing_is_refused_cross_site(client):
@@ -204,6 +207,8 @@ def test_an_approved_edit_is_what_gets_sent(client):
     client.post(f"/api/outbox/{item_id}/edit",
                 json={"subject": "your portal", "body": "Hello Brightline Portals team,\n\nSam"})
     assert client.post(f"/api/outbox/{item_id}/approve").json()["success"]
+    approval_review = asyncio.run(state.get_email_claim_review(item_id))
+    assert approval_review["final_decision"] == "operator_approved"
 
     async def send():
         async with aiosqlite.connect(client.db_path) as db:
@@ -216,6 +221,13 @@ def test_an_approved_edit_is_what_gets_sent(client):
     # The edit as saved, with the compliance footer the Sender adds underneath.
     assert [(m["subject"], m["body"].split("\n\n" + LINE)[0]) for m in sent] == [
         ("your portal", "Hello Brightline Portals team,\n\nSam")]
+    delivery_review = asyncio.run(state.get_email_claim_review(item_id))
+    assert delivery_review["final_decision"] == "provider_confirmed_sent"
+    assert delivery_review["generated_content"]["body"] == sent[0]["body"]
+    assert delivery_review["provider_confirmation"] == {
+        "provider": "fake", "status": "accepted",
+        "message_id": "<m1@x>", "thread_ref": "t1",
+    }
 
 
 def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):

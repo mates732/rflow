@@ -551,10 +551,10 @@ def test_yes_applies(tmp_path):
 def test_tty_asks_and_no_means_no(tmp_path):
     path = tmp_path / ".claude.json"
     path.write_text("{}", encoding="utf-8")
-    code, text = run(tmp_path, "install", tty=True, answer="")
+    code, _text = run(tmp_path, "install", tty=True, answer="")
     assert code == 1
     assert path.read_text(encoding="utf-8") == "{}"
-    code, text = run(tmp_path, "install", tty=True, answer="y")
+    code, _text = run(tmp_path, "install", tty=True, answer="y")
     assert code == 0
     assert "sellbird" in json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
 
@@ -590,9 +590,8 @@ def test_already_set_up_exits_zero_without_asking(tmp_path):
 
 
 def test_plain_sellbird_mcp_still_serves_stdio(monkeypatch, capsys):
-    import sellbird.cli as cli
-    import sellbird.home as home
     import sellbird.mcp_server as server
+    from sellbird import cli, home
 
     served = []
     monkeypatch.setattr(server, "run_stdio", lambda: served.append(True))
@@ -605,8 +604,7 @@ def test_plain_sellbird_mcp_still_serves_stdio(monkeypatch, capsys):
 
 
 def test_cli_routes_install(monkeypatch, capsys):
-    import sellbird.cli as cli
-    import sellbird.home as home
+    from sellbird import cli, home
 
     seen = {}
 
@@ -624,9 +622,8 @@ def test_cli_routes_install(monkeypatch, capsys):
 
 @pytest.mark.parametrize("argv", [["sellbird", "mcp", "--yes"], ["sellbird", "mcp", "--print"]])
 def test_flags_without_an_action_are_an_error(monkeypatch, capsys, argv):
-    import sellbird.cli as cli
-    import sellbird.home as home
     import sellbird.mcp_server as server
+    from sellbird import cli, home
 
     served = []
     monkeypatch.setattr(server, "run_stdio", lambda: served.append(True))

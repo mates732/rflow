@@ -1,8 +1,11 @@
-"""PROFILE collector — what a business is, from three HTTP requests.
+"""PROFILE collector — bounded reads of a business's public website.
 
 Cost: $0. No browser, no model. Homepage + robots.txt + sitemap.xml (+ the
 team and careers pages when present, and the company's public job-board feed
 when its site links one), then regex over HTML we already hold.
+
+Requests and company passes have finite budgets. Attempts, successes and
+uncertain outcomes are tracked separately from observations.
 
 This is the highest value-per-effort stage in the pipeline: it produces the
 signals that actually make an email specific — who their incumbent agency is,
@@ -10,26 +13,48 @@ whether they're spending on ads today, what's missing from their site.
 """
 
 import asyncio
+import json
 import logging
-from html import unescape as html_unescape
 import random
 import re
+import sqlite3
 import unicodedata
-from datetime import date, datetime, timedelta, timezone
+from contextvars import ContextVar
+from datetime import UTC, date, datetime
+from html import escape as html_escape
+from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from sellbird.collectors.ats import (
+    detect_board,
+    matching_roles,
+    read_board,
+    role_keywords,
+)
+from sellbird.collectors.business_contacts import (
+    CONTACT_PATHS as BUSINESS_CONTACT_PATHS,
+)
+from sellbird.collectors.business_contacts import (
+    MAX_PAGE_BYTES,
+    extract_contacts,
+    local_identity,
+)
+from sellbird.collectors.discover import (
+    name_from_domain,
+    name_matches_domain,
+    site_name_from_html,
+)
 from sellbird.public_http import public_http_client
 from sellbird.startups import funding_text
 
-from sellbird.collectors.ats import detect_board, matching_roles, read_board, role_keywords
-
-from sellbird.collectors.discover import (
-    name_from_domain, name_matches_domain, site_name_from_html,
-)
-
 logger = logging.getLogger("sellbird.collectors.profile")
+_optional_profile = ContextVar("optional_profile", default=False)
+
+
+class OptionalProfileBudgetExhausted(Exception):
+    pass
 
 TIMEOUT = httpx.Timeout(connect=8.0, read=12.0, write=8.0, pool=8.0)
 USER_AGENTS = [
@@ -68,10 +93,10 @@ BENIGN_HOSTS = (
 # an email is worse than saying nothing at all.
 STRONG_CREDIT = re.compile(
     r"\b(powered|website|site|web\s*design|designed|developed|built|created|"
-    r"marketing)\s+(by|&)\b", re.I)
+    r"marketing)\s+(by|&)\b", re.IGNORECASE)
 DESCRIPTIVE_CREDIT = re.compile(
     r"\b(web\s*design|website\s*design|digital\s*marketing|seo|marketing\s*"
-    r"agency|web\s*development)\b", re.I)
+    r"agency|web\s*development)\b", re.IGNORECASE)
 RECORD_FLOOR = 0.75
 
 # ── Tech / platform fingerprints (name -> regexes over raw HTML) ──
@@ -117,11 +142,10 @@ CAREERS_PATHS = ("/careers", "/jobs", "/join-us", "/employment", "/hiring",
 # A homepage link to the careers page beats guessing paths: careers.acme.com
 # and /company/jobs are as common as /careers. Whole path segments and whole
 # anchors only: "/scheduling/hiring-marketplaces" is a product page.
-_CAREERS_HOST = re.compile(r"^(careers?|jobs|join)\.", re.I)
-_CAREERS_SEGMENTS = frozenset("""careers career jobs join join-us joinus work-with-us
-open-roles open-positions hiring""".split())
+_CAREERS_HOST = re.compile(r"^(careers?|jobs|join)\.", re.IGNORECASE)
+_CAREERS_SEGMENTS = frozenset(["careers", "career", "jobs", "join", "join-us", "joinus", "work-with-us", "open-roles", "open-positions", "hiring"])
 _CAREERS_ANCHOR = re.compile(r"^(careers?|jobs|join us|join (our|the) team|we['’]?re hiring"
-                             r"|open (roles|positions)|work with us)$", re.I)
+                             r"|open (roles|positions)|work with us)$", re.IGNORECASE)
 # Roles recorded per company from a board. The first few say it; twenty rows
 # of "Account Executive, <city>" don't say more.
 MAX_BOARD_ROLES = 5
@@ -154,29 +178,7 @@ def nfc(text: str) -> str:
 # "Request Service", "Baker History" and "Commercial Services" pass a
 # Firstname-Lastname regex and become contacts — the single most common
 # failure mode when scraping team pages.
-NON_NAME_WORDS = frozenset("""
-service services repair repairs roofing roof roofs contractor contracting
-commercial residential industrial storm damage restoration installation
-history about contact quote quotes estimate estimates free request get call
-learn more read view our their your team staff careers jobs home page site
-company companies inc llc ltd corp group solutions systems partners
-gallery projects reviews testimonials financing warranty insurance claims
-maintenance inspection replacement gutters siding windows doors metal shingle
-shingles tile flat emergency 24 hour hours today now new best top quality
-privacy policy terms conditions sitemap blog news events why choose us
-areas served locations location city county state north south east west
-español espanol menu skip navigation search close open toggle
-hoa hoas condo condos association associations board boards community
-communities management property properties owners residents customer care
-scope alignment implementation consistency communication process driven
-focused structured
-chauffage climatisation ventilation refrigeration thermopompe thermopompes
-climatiseur climatiseurs fournaise fournaises plomberie electricite toiture
-entretien reparation reparations urgence soumission soumissions estimation
-residentiel residentielle commercial commerciale industriel industrielle
-produits produit garantie garanties financement subventions subvention
-realisations accueil equipe equipes propos joindre contactez
-""".split())
+NON_NAME_WORDS = frozenset(["service", "services", "repair", "repairs", "roofing", "roof", "roofs", "contractor", "contracting", "commercial", "residential", "industrial", "storm", "damage", "restoration", "installation", "history", "about", "contact", "quote", "quotes", "estimate", "estimates", "free", "request", "get", "call", "learn", "more", "read", "view", "our", "their", "your", "team", "staff", "careers", "jobs", "home", "page", "site", "company", "companies", "inc", "llc", "ltd", "corp", "group", "solutions", "systems", "partners", "gallery", "projects", "reviews", "testimonials", "financing", "warranty", "insurance", "claims", "maintenance", "inspection", "replacement", "gutters", "siding", "windows", "doors", "metal", "shingle", "shingles", "tile", "flat", "emergency", "24", "hour", "hours", "today", "now", "new", "best", "top", "quality", "privacy", "policy", "terms", "conditions", "sitemap", "blog", "news", "events", "why", "choose", "us", "areas", "served", "locations", "location", "city", "county", "state", "north", "south", "east", "west", "español", "espanol", "menu", "skip", "navigation", "search", "close", "open", "toggle", "hoa", "hoas", "condo", "condos", "association", "associations", "board", "boards", "community", "communities", "management", "property", "properties", "owners", "residents", "customer", "care", "scope", "alignment", "implementation", "consistency", "communication", "process", "driven", "focused", "structured", "chauffage", "climatisation", "ventilation", "refrigeration", "thermopompe", "thermopompes", "climatiseur", "climatiseurs", "fournaise", "fournaises", "plomberie", "electricite", "toiture", "entretien", "reparation", "reparations", "urgence", "soumission", "soumissions", "estimation", "residentiel", "residentielle", "commercial", "commerciale", "industriel", "industrielle", "produits", "produit", "garantie", "garanties", "financement", "subventions", "subvention", "realisations", "accueil", "equipe", "equipes", "propos", "joindre", "contactez"])
 
 # Tokens that are words, not names, whatever the vertical: abstract nouns
 # ("Scope Alignment", "Board Communication") and shouted acronyms ("HOA").
@@ -197,7 +199,7 @@ def _is_name_token(token: str) -> bool:
 # Block-level tags separate a name, its title, and the bio that follows; the
 # first text chunk after the name heading is the title, nothing further.
 _BLOCK_BREAK = re.compile(r"(?i)<(?:/?(?:p|div|li|ul|ol|section|article|td|tr)\b[^>]*|br\s*/?)>")
-_CONNECTORS = frozenset("of and the for & to in at de du des la le et en au aux a".split())
+_CONNECTORS = frozenset(["of", "and", "the", "for", "&", "to", "in", "at", "de", "du", "des", "la", "le", "et", "en", "au", "aux", "a"])
 
 
 def _title_chunks(raw_after: str) -> list[str]:
@@ -240,7 +242,7 @@ DECISION_MAKER_TITLES = (
 
 
 ROLE_HINT = re.compile(
-    r"\b(owner|founder|president|ceo|cfo|coo|cto|principal|partner|manager|"
+    r"\b(majitel(?:ka)?|jednatel(?:ka)?|zakladatel(?:ka)?|owner|founder|president|ceo|cfo|coo|cto|principal|partner|manager|"
     r"director|supervisor|superintendent|foreman|estimator|specialist|"
     r"consultant|coordinator|representative|rep|sales|marketing|operations|"
     r"office|project|account|service|technician|installer|inspector|"
@@ -253,7 +255,7 @@ ROLE_HINT = re.compile(
     r"estimat(?:eur|rice)|representante?|conseill(?:er|ere)|coordonnat(?:eur|rice)|contremaitre|"
     r"superviseure?|responsable|chargee?|ventes|comptable|administrat(?:eur|rice)|ingenieure?|"
     r"frigoriste|mecanicien(?:ne)?|installat(?:eur|rice)|repartit(?:eur|rice)|secretaire|"
-    r"receptionniste)\b", re.I)
+    r"receptionniste)\b", re.IGNORECASE)
 
 
 def title_looks_like_role(text: str) -> bool:
@@ -338,7 +340,7 @@ def _text(html: str) -> str:
 # applying) are not.
 YC_OWNED_DOMAINS = ("ycombinator.com", "workatastartup.com", "startupschool.org")
 _YC = r"(?:YC|Y[\s-]?Combinator)"
-_YC_LINK_RE = re.compile(r"ycombinator\.com\\?/companies\\?/([a-z0-9][\w-]*)", re.I)
+_YC_LINK_RE = re.compile(r"ycombinator\.com\\?/companies\\?/([a-z0-9][\w-]*)", re.IGNORECASE)
 YC_ABOUT_PATHS = ("/about", "/about-us", "/company", "/our-story")
 FUNDING_PATHS = ("/press", "/news", "/newsroom", "/blog")
 _YC_SEASONS = {"w": "W", "winter": "W", "s": "S", "summer": "S",
@@ -348,11 +350,11 @@ _SEASON_WORD = r"(Winter|Summer|Fall|Spring)"
 # batch", "Y Combinator alumni (W19)", "the Summer 2023 batch of Y Combinator".
 _YC_BATCH_RES = (
     re.compile(rf"\b{_YC}(?:['’]s)?\s*(?:(?:alumni|alums?|company|startup)\s*)?[\(\[]?\s*"
-               r"(W|S|F|X)\s*'?(\d{2})\b(?![\w-]*\s*(?:Ultra|Plus|Pro|FE|Max)\b)", re.I),
-    re.compile(rf"\b{_YC}(?:['’]s)?\s+{_SEASON_WORD}\s+(?:batch\s+)?(\d{{4}})\b", re.I),
-    re.compile(rf"\b{_SEASON_WORD}\s+(\d{{4}})\s+batch\s+(?:of|at)\s+{_YC}\b", re.I),
-    re.compile(rf"\b{_YC}\s+(?:in|during)\s+(?:the\s+)?{_SEASON_WORD}\s+(?:of\s+)?(\d{{4}})\b", re.I),
-    re.compile(rf"\b{_YC}\s+demo day\s*[\(\[]\s*(W|S|F|X)\s*'?(\d{{2}})\b", re.I),
+               r"(W|S|F|X)\s*'?(\d{2})\b(?![\w-]*\s*(?:Ultra|Plus|Pro|FE|Max)\b)", re.IGNORECASE),
+    re.compile(rf"\b{_YC}(?:['’]s)?\s+{_SEASON_WORD}\s+(?:batch\s+)?(\d{{4}})\b", re.IGNORECASE),
+    re.compile(rf"\b{_SEASON_WORD}\s+(\d{{4}})\s+batch\s+(?:of|at)\s+{_YC}\b", re.IGNORECASE),
+    re.compile(rf"\b{_YC}\s+(?:in|during)\s+(?:the\s+)?{_SEASON_WORD}\s+(?:of\s+)?(\d{{4}})\b", re.IGNORECASE),
+    re.compile(rf"\b{_YC}\s+demo day\s*[\(\[]\s*(W|S|F|X)\s*'?(\d{{2}})\b", re.IGNORECASE),
 )
 # What a claim looks like. Anchored at the start of a sentence, so the
 # company is the one being described, not a customer, a team member or an
@@ -375,14 +377,14 @@ class _ProgramClaims:
 
     def __init__(self, prog: str, batch: str, nouns: str, programs: str, extra: str = "",
                  strict: bool = False):
-        self.mention = re.compile(rf"\b{prog}\b", re.I)
+        self.mention = re.compile(rf"\b{prog}\b", re.IGNORECASE)
         self.extra = extra          # more shapes after the subject (accelerators only)
         self.strict = strict        # an event is never backing, even with a year ("Startup Weekend 2019")
         # a whole line that is a badge: backing words or a batch, not a bare name
         self.badge = re.compile(
             rf"^\(?\s*(?:(?:backed|funded|supported)\s+by\s+{prog}(?:\s*[\(\[]?\s*{batch}\s*[\)\]]?)?"
             rf"|{prog}[\s-]+(?:backed|funded)(?:\s*[\(\[]?\s*{batch}\s*[\)\]]?)?"
-            rf"|{prog}\s*[\(\[]?\s*{batch}\s*[\)\]]?)\s*\)?\.?$", re.I)
+            rf"|{prog}\s*[\(\[]?\s*{batch}\s*[\)\]]?)\s*\)?\.?$", re.IGNORECASE)
         self.body = (
             rf"{_FILLER}\s+(?:backed by|funded by|supported by|part of|a member of|members of|graduated from|"
             rf"alumni of|alums? of|went through|joined|hatched (?:in|at)|incubated (?:in|at|by)|accepted into|"
@@ -395,14 +397,14 @@ class _ProgramClaims:
         )
         # "in YC" only after a form of be ("we were in YC"), not "believe in YC".
         self.in_needs_be = re.compile(
-            rf"(?<!\bwere)(?<!\bwas)(?<!\bare)(?<!\bis)(?<!\bbeen)\s+in\s+(?:the\s+)?{prog}\b", re.I)
+            rf"(?<!\bwere)(?<!\bwas)(?<!\bare)(?<!\bis)(?<!\bbeen)\s+in\s+(?:the\s+)?{prog}\b", re.IGNORECASE)
         # "<subject> ... and is backed by YC", but not "...companies that are backed by YC".
         self.later = (rf"[^.]{{0,80}}?(?<!\bthat)(?<!\bwhich)(?<!\bwho)\s+(?:is|are|was|were|has been|have been)"
                       rf"\s+(?:proudly\s+)?(?:backed|funded|supported)\s+by\s+{prog}\b")
-        self.investors = re.compile(rf"^(?:our\s+)?investors?\s*(?:include|including|are|:)[^.]{{0,80}}\b{prog}\b", re.I)
-        self.leading = re.compile(rf"^(?:backed|funded|supported)\s+by\s+{prog}\b", re.I)
+        self.investors = re.compile(rf"^(?:our\s+)?investors?\s*(?:include|including|are|:)[^.]{{0,80}}\b{prog}\b", re.IGNORECASE)
+        self.leading = re.compile(rf"^(?:backed|funded|supported)\s+by\s+{prog}\b", re.IGNORECASE)
         # One of its programs right after the mention, with no batch: not backing.
-        self.programs = re.compile(rf"\b{prog}(?:['’]s)?\s+(?:{programs})\b", re.I)
+        self.programs = re.compile(rf"\b{prog}(?:['’]s)?\s+(?:{programs})\b", re.IGNORECASE)
 
     def claims(self, html: str, domain: str, cohort) -> list:
         """The cohort found in each sentence that claims the program (None
@@ -413,7 +415,7 @@ class _ProgramClaims:
         # for acmecorp.com): any separators between its letters.
         spelled = r"[\s.-]?".join(re.escape(ch) for ch in _alnum(name)) if len(_alnum(name)) >= 3 else ""
         subject = rf"(?:{_SELF_SUBJECT}" + (rf"|{spelled}\b" if spelled else "") + r")"
-        claim_re = re.compile(rf"^{_FOUNDED_PREFIX}{subject},?(?:{self.body}|{self.later}{self.extra})", re.I)
+        claim_re = re.compile(rf"^{_FOUNDED_PREFIX}{subject},?(?:{self.body}|{self.later}{self.extra})", re.IGNORECASE)
         found_in = []
         for sentence in _lines(html):
             if not self.mention.search(sentence):
@@ -421,7 +423,7 @@ class _ProgramClaims:
             found = cohort(sentence)
             match = claim_re.search(sentence)
             if match and self.in_needs_be.search(match.group(0)) and not re.search(
-                    r"\bin\s+the\s+\w+\s+\d{4}\s+batch|hatched in|incubated in|participated in", match.group(0), re.I):
+                    r"\bin\s+the\s+\w+\s+\d{4}\s+batch|hatched in|incubated in|participated in", match.group(0), re.IGNORECASE):
                 match = None
             ok = bool(self.badge.match(sentence) or match or self.investors.search(sentence)
                       or self.leading.search(sentence))
@@ -439,7 +441,7 @@ _YC_CLAIMS = _ProgramClaims(
 _BADGE_RE, _CLAIM_BODY, _IN_NEEDS_BE = _YC_CLAIMS.badge, _YC_CLAIMS.body, _YC_CLAIMS.in_needs_be
 _LATER_BACKING, _INVESTORS_RE = _YC_CLAIMS.later, _YC_CLAIMS.investors
 _LEADING_BACKING_RE, _YC_PROGRAM_RE = _YC_CLAIMS.leading, _YC_CLAIMS.programs
-_ATTR_TEXT_RE = re.compile(r"""\b(?:alt|title|aria-label)=["']([^"']{0,200})["']""", re.I)
+_ATTR_TEXT_RE = re.compile(r"""\b(?:alt|title|aria-label)=["']([^"']{0,200})["']""", re.IGNORECASE)
 _BLOCK_TAG_RE = re.compile(r"(?i)</?(?:p|div|h[1-6]|li|ul|ol|br|section|footer|header|nav|article|td|tr|table|blockquote|figcaption|dt|dd)\b[^>]*>")
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\s*[|•·]\s*|\n")
 _PREFIXES = re.compile(r"^(?:get|try|use|join)(?=\w{4})")
@@ -546,14 +548,14 @@ def _cohort_finder(prog: str):
     ("Techstars '24", "Techstars Boulder 2023", "AI Grant batch 3",
     "speedrun SR003"), normalised, or None."""
     shapes = (
-        (re.compile(rf"\b{prog}(?:['’]s)?{_CITY}\s*[\(\[,]?\s*(?:class of\s+)?['’](\d{{2}})\b", re.I),
+        (re.compile(rf"\b{prog}(?:['’]s)?{_CITY}\s*[\(\[,]?\s*(?:class of\s+)?['’](\d{{2}})\b", re.IGNORECASE),
          lambda m: f"20{m.group(1)}"),
-        (re.compile(rf"\b{prog}(?:['’]s)?{_CITY}\s*[\(\[,]?\s*(?:class of\s+)?(20\d{{2}})\b", re.I),
+        (re.compile(rf"\b{prog}(?:['’]s)?{_CITY}\s*[\(\[,]?\s*(?:class of\s+)?(20\d{{2}})\b", re.IGNORECASE),
          lambda m: m.group(1)),
-        (re.compile(rf"\b{prog}\s+(\d{{2}})\s*[\)\]]", re.I), lambda m: f"20{m.group(1)}"),
-        (re.compile(rf"\b{prog}(?:['’]s)?\s+(?:batch|cohort)\s*#?\s*(\d{{1,2}})\b", re.I),
+        (re.compile(rf"\b{prog}\s+(\d{{2}})\s*[\)\]]", re.IGNORECASE), lambda m: f"20{m.group(1)}"),
+        (re.compile(rf"\b{prog}(?:['’]s)?\s+(?:batch|cohort)\s*#?\s*(\d{{1,2}})\b", re.IGNORECASE),
          lambda m: f"batch {int(m.group(1))}"),
-        (re.compile(rf"\b{prog}(?:['’]s)?\s*[\(\[]?\s*(?-i:SR)\s*(\d{{1,3}})\b", re.I),
+        (re.compile(rf"\b{prog}(?:['’]s)?\s*[\(\[]?\s*(?-i:SR)\s*(\d{{1,3}})\b", re.IGNORECASE),
          lambda m: f"SR{int(m.group(1)):03d}"),
     )
 
@@ -587,14 +589,14 @@ _ACC_CLAIMS = tuple((name, _ProgramClaims(prog, _ACC_BATCH, _ACC_NOUNS, _ACC_EVE
 # between. Customers' and partners' walls don't count.
 _WALL_LABEL_RE = re.compile(
     r"""(?:>|["'])\s*(?:(?:proudly\s+)?(?:backed|funded|supported)\s+by|(?:our\s+)?investors?"""
-    r"""(?:\s+(?:and|&)\s+partners?)?(?:\s+logos?)?)\s*:?\s*(?:<|["'])""", re.I)
+    r"""(?:\s+(?:and|&)\s+partners?)?(?:\s+logos?)?)\s*:?\s*(?:<|["'])""", re.IGNORECASE)
 _WALL_SPAN, _WALL_TEXT = 4000, 300
 _SECTION_END_RE = re.compile(r"(?i)<h[1-6]\b|</section>")
 _OTHER_WALL_RE = re.compile(r"(?i)\b(?:customers?|clients?|partners?|trusted by|used by|featured in|as seen)\b")
 
 
 def _on_logo_wall(html: str, prog: str) -> bool:
-    logo = re.compile(rf"""(?:\b(?:alt|aria-label|title)=["']|>)\s*{prog}\b[^"'<]{{0,30}}(?:["']|<)""", re.I)
+    logo = re.compile(rf"""(?:\b(?:alt|aria-label|title)=["']|>)\s*{prog}\b[^"'<]{{0,30}}(?:["']|<)""", re.IGNORECASE)
     for label in _WALL_LABEL_RE.finditer(html):
         end = label.end() + _WALL_SPAN
         stop = _SECTION_END_RE.search(html, label.end(), end)
@@ -656,7 +658,7 @@ _NOT_THEIR_RAISE = re.compile(
     r"|(?<!\bto )\bfund\b(?!\s+(?:our|the|its|their)\b)|\bto invest\b|\bthe bar\b"
     # an investor's site: "our Series A investment in Acme", "a seed round for Acme"
     r"|\b(?:investment|round|funding|stake)\s+(?:in|into|for)\s+(?!our\b|us\b)(?-i:[A-Z])"
-    r"|\bportfolio compan", re.I)
+    r"|\bportfolio compan", re.IGNORECASE)
 # With no round named, money is a raise only when the sentence says so
 # (funding, investors, led by) or "we raised $XM" says it plainly; never
 # loans, verdicts, deals or donations (law firms, brokers and builders
@@ -665,27 +667,27 @@ _NOT_FUNDING_MONEY = re.compile(
     r"\b(?:arr|mrr|revenue|sales|bookings|pipeline|contracts?|deals?|orders?|savings|grants?|loans?|mortgages?"
     r"|verdicts?|settlements?|judgments?|transactions?|projects?|volume|worth|donations?|donated|charity"
     r"|charities|gala|auction|fundraiser|scholarships?|claims?|recover(?:ed|ies|y)|properties|homes|listings"
-    r"|awards?|for)\b", re.I)
+    r"|awards?|for)\b", re.IGNORECASE)
 _FUNDING_EVIDENCE = re.compile(
-    r"\b(?:funding|investment|financing|led by|co-led by|investors?|venture|backed by)\b", re.I)
+    r"\b(?:funding|investment|financing|led by|co-led by|investors?|venture|backed by)\b", re.IGNORECASE)
 # A date in another clause ("..., and in March 2025 we launched") isn't the raise's.
 _CLAUSE_END_RE = re.compile(r",\s+(?:and|but|while|then|before|after|since)\b|;|\s+and\s+(?:in|on|then|later)\b",
-                            re.I)
+                            re.IGNORECASE)
 _MONTHS = {m: i for i, m in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 _MONTH_DATE_RE = re.compile(
     r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
-    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:(\d{1,2})(?:st|nd|rd|th)?,?\s+)?(20\d{2})\b", re.I)
+    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(?:(\d{1,2})(?:st|nd|rd|th)?,?\s+)?(20\d{2})\b", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 _YEAR_RE = re.compile(r"(?:\bin\s+|\(\s*)(20\d{2})\b")
 _JSONLD_DATE_RE = re.compile(r'"datePublished"\s*:\s*"(20\d{2}-\d{2}-\d{2})')
 _META_DATE_RES = (
     re.compile(r"""<meta[^>]+(?:property|name)=["'](?:article:published_time|date|pubdate)["'][^>]*"""
-               r"""content=["'](20\d{2}-\d{2}-\d{2})""", re.I),
+               r"""content=["'](20\d{2}-\d{2}-\d{2})""", re.IGNORECASE),
     re.compile(r"""<meta[^>]+content=["'](20\d{2}-\d{2}-\d{2})[^"']*["'][^>]*"""
-               r"""(?:property|name)=["'](?:article:published_time|date|pubdate)["']""", re.I),
+               r"""(?:property|name)=["'](?:article:published_time|date|pubdate)["']""", re.IGNORECASE),
 )
-_TIME_RE = re.compile(r"""<time\b[^>]*datetime=["'](20\d{2}-\d{2}-\d{2})""", re.I)
+_TIME_RE = re.compile(r"""<time\b[^>]*datetime=["'](20\d{2}-\d{2}-\d{2})""", re.IGNORECASE)
 _URL_DATE_RES = (re.compile(r"/(20\d{2})-(\d{2})-(\d{2})(?:[/-]|$)"), re.compile(r"/(20\d{2})/(\d{2})/"))
 
 
@@ -703,7 +705,7 @@ def _sentence_date(sentence: str) -> str:
 
 
 _ARTICLE_PATH_RE = re.compile(
-    r"/(?:press|news|newsroom|blog|posts?|announc\w*|stories|updates|articles?|insights)(?:[/-]|$)", re.I)
+    r"/(?:press|news|newsroom|blog|posts?|announc\w*|stories|updates|articles?|insights)(?:[/-]|$)", re.IGNORECASE)
 _ARTICLE_TYPE_RE = re.compile(
     r'"@type"\s*:\s*\[?\s*"(?:NewsArticle|BlogPosting|Article|PressRelease|ReportageNewsArticle|TechArticle)"')
 
@@ -754,10 +756,10 @@ def _amount(symbol: str, number: str, suffix: str) -> str:
 
 
 def _amount_in(text: str) -> str:
-    m = re.search(_AMOUNT, text, re.I)
+    m = re.search(_AMOUNT, text, re.IGNORECASE)
     if m:
         return _amount(m.group(1), m.group(2), m.group(3))
-    m = re.search(_AMOUNT_WORD, text, re.I)
+    m = re.search(_AMOUNT_WORD, text, re.IGNORECASE)
     return _amount(_CURRENCY[m.group(3).lower()], m.group(1), m.group(2)) if m else ""
 
 
@@ -782,14 +784,14 @@ def funding_round(html: str, domain: str = "", url: str = "") -> dict | None:
     subject = r"(?:we(?:['’]ve)?|the company|our company" + (rf"|{spelled}\b" if spelled else "") + r")"
     raised = re.compile(
         rf"^{_LEAD_IN}{_ANNOUNCE}?{subject},?(?:\s+(?:has|have|had|just|now|recently|officially|successfully"
-        rf"|today|also|finally))*\s+{_RAISE_VERB}\b(?P<rest>{_CLAUSE}{{0,160}})", re.I)
+        rf"|today|also|finally))*\s+{_RAISE_VERB}\b(?P<rest>{_CLAUSE}{{0,160}})", re.IGNORECASE)
     owner = r"(?:our" + (rf"|{spelled}['’]s" if spelled else "") + r")"
     announced = re.compile(
         rf"^{_LEAD_IN}(?:(?:announcing|introducing|celebrating)\s+|{_ANNOUNCE})(?:that\s+)?{owner}\s+"
-        rf"(?P<rest>(?:{_AMOUNT}\s+)?{_ROUND}{_CLAUSE}{{0,160}})", re.I)
+        rf"(?P<rest>(?:{_AMOUNT}\s+)?{_ROUND}{_CLAUSE}{{0,160}})", re.IGNORECASE)
     led = re.compile(
         rf"^{owner}\s+(?P<rest>(?:{_AMOUNT}\s+)?{_ROUND}(?:\s+(?:round|funding|financing))?"
-        rf"(?:\s+(?:was|is|has been))?\s+(?:led|co-led|closed|backed)\b{_CLAUSE}{{0,160}})", re.I)
+        rf"(?:\s+(?:was|is|has been))?\s+(?:led|co-led|closed|backed)\b{_CLAUSE}{{0,160}})", re.IGNORECASE)
     claims = []
     for sentence in _lines(html):
         m = raised.search(sentence) or announced.search(sentence) or led.search(sentence)
@@ -800,7 +802,7 @@ def funding_round(html: str, domain: str = "", url: str = "") -> dict | None:
         rest = rest[:end.start()] if end else rest
         if _NOT_THEIR_RAISE.search(rest):
             continue
-        rnd = re.search(rf"\b{_ROUND}", rest, re.I)
+        rnd = re.search(rf"\b{_ROUND}", rest, re.IGNORECASE)
         amount = _amount_in(rest)
         if not rnd:
             plain = (m.groupdict().get("verb") or "").lower().startswith("rais") and amount[-1:] in ("M", "B")
@@ -840,6 +842,35 @@ def _page_title(html: str) -> str:
     return html_unescape(re.sub(r"(?s)<[^>]+>", " ", " ".join(parts))).lower()
 
 
+def _meta_description(html: str) -> str:
+    for tag in re.findall(r"(?is)<meta\b[^>]*>", html or ""):
+        name = re.search(r"""(?i)\b(?:name|property)=["'](?:description|og:description)["']""", tag)
+        content = re.search(r"""(?i)\bcontent=["']([^"']+)["']""", tag)
+        if name and content:
+            return html_unescape(content.group(1)).strip()[:1000]
+    return ""
+
+
+def _evidence_excerpt(html: str, value: str) -> str:
+    """Find source text containing the extracted value; never synthesize an excerpt."""
+    plain = html_unescape(re.sub(r"(?is)<[^>]+>", " ", html or ""))
+    chunks = [re.sub(r"\s+", " ", part).strip()
+              for part in re.split(r"[\r\n.!?]+", plain)]
+    tokens = {
+        token for token in re.findall(r"[a-z0-9]+", (value or "").casefold())
+        if len(token) > 1
+    }
+    if not tokens:
+        return ""
+    best, best_score = "", 0.0
+    for chunk in chunks:
+        chunk_tokens = set(re.findall(r"[a-z0-9]+", chunk.casefold()))
+        score = len(tokens & chunk_tokens) / len(tokens)
+        if score > best_score:
+            best, best_score = chunk, score
+    return best[:800] if best_score >= 0.75 else ""
+
+
 class ProfileCollector:
     """Fetches a business's public pages and emits observations.
 
@@ -848,7 +879,7 @@ class ProfileCollector:
     """
 
     def __init__(self, state, confirmed: set[str] | None = None, timeout: float = 12.0,
-                 role_keywords: list[str] | None = None):
+                 role_keywords: list[str] | None = None, config=None):
         self.state = state
         self.confirmed = confirmed if confirmed is not None else set()
         self.timeout = timeout
@@ -859,13 +890,28 @@ class ProfileCollector:
         # Hosts that answered with a bot challenge (SiteGround's 202,
         # Cloudflare's "Just a moment...") rather than a page.
         self.challenged: set[str] = set()
+        icp = getattr(config, "icp", None)
+        self.local_business = bool(getattr(icp, "local_business", False))
+        self.country_code = getattr(icp, "country_code", "")
+        self.company_timeout = 90.0 if self.local_business else 180.0
+        self.concurrency = 3
+        self.request_limit = 16 if self.local_business else 40
+        self.pages: dict[str, str] = {}
+        self.fetch_errors: dict[str, str] = {}
+        self.request_counts: dict[str, int] = {}
+        self.request_total = 0
+        self.domain_locks: dict[str, asyncio.Lock] = {}
+        self.last_requests: dict[str, float] = {}
+        self.outcomes: dict[str, dict] = {}
+        self.company_context: dict[str, dict] = {}
 
     def wants(self, code: str) -> bool:
         return code in self.confirmed
 
     async def __aenter__(self):
         self._client = public_http_client(
-            timeout=TIMEOUT,
+            timeout=httpx.Timeout(connect=TIMEOUT.connect, read=self.timeout,
+                                  write=TIMEOUT.write, pool=TIMEOUT.pool),
             headers={"User-Agent": random.choice(USER_AGENTS),
                      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
         )
@@ -876,21 +922,68 @@ class ProfileCollector:
             await self._client.aclose()
 
     async def _get(self, url: str) -> str:
-        try:
-            resp = await self._client.get(url)
-        except (httpx.HTTPError, ValueError) as e:
-            logger.debug(f"fetch failed {url}: {e}")
+        from sellbird.public_http import UnsafeURLError
+        if self._client is None:
+            raise RuntimeError("Open ProfileCollector before fetching websites")
+        if url in self.pages:
+            return self.pages[url]
+        host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+        lock = self.domain_locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            if url in self.pages:
+                return self.pages[url]
+            for attempt in range(2):
+                if self.request_counts.get(host, 0) >= self.request_limit:
+                    if _optional_profile.get():
+                        raise OptionalProfileBudgetExhausted
+                    self.fetch_errors[url] = "request_budget_exhausted"
+                    break
+                self.request_counts[host] = self.request_counts.get(host, 0) + 1
+                self.request_total += 1
+                wait = 0.2 - (asyncio.get_running_loop().time() - self.last_requests.get(host, 0))
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self.last_requests[host] = asyncio.get_running_loop().time()
+                try:
+                    async with asyncio.timeout(self.timeout + TIMEOUT.connect):
+                        async with self._client.stream("GET", url) as resp:
+                            final_host = (resp.url.host or "").lower().removeprefix("www.")
+                            if final_host != host:
+                                self.fetch_errors[url] = "redirected_to_other_site"
+                                break
+                            body = bytearray()
+                            async for chunk in resp.aiter_bytes():
+                                body.extend(chunk)
+                                if len(body) > MAX_PAGE_BYTES:
+                                    raise ValueError("page_too_large")
+                            text = bytes(body).decode(resp.encoding or "utf-8", errors="replace")
+                            if looks_like_challenge(text, resp.status_code):
+                                self.challenged.add(host)
+                                self.fetch_errors[url] = "bot_challenge"
+                                break
+                            if resp.status_code == 200:
+                                ctype = resp.headers.get("content-type", "")
+                                if any(t in ctype for t in ("html", "xml", "text")):
+                                    self.pages[url] = text
+                                    return text
+                                self.fetch_errors[url] = "unsupported_content_type"
+                                break
+                            self.fetch_errors[url] = f"http_{resp.status_code}"
+                            if resp.status_code not in (429, 500, 502, 503, 504):
+                                break
+                except UnsafeURLError:
+                    self.fetch_errors[url] = "unsafe_destination"
+                    break
+                except ValueError:
+                    self.fetch_errors[url] = "invalid_or_oversized_response"
+                    break
+                except (httpx.HTTPError, TimeoutError) as exc:
+                    self.fetch_errors[url] = type(exc).__name__
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+            self.pages[url] = ""
+            logger.info("profile fetch failed: %s (%s)", host, self.fetch_errors.get(url, "unknown"))
             return ""
-        if resp.status_code in (200, 202, 403, 429, 503) and looks_like_challenge(
-                resp.text or "", resp.status_code):
-            self.challenged.add(urlparse(url).netloc.lower().removeprefix("www."))
-            return ""
-        if resp.status_code != 200:
-            return ""
-        ctype = resp.headers.get("content-type", "")
-        if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
-            return ""
-        return resp.text
 
     async def _resolve_site(self, domain: str) -> tuple[str, str]:
         """Return (working base url, homepage html), or ("", "") if none work.
@@ -967,11 +1060,11 @@ class ProfileCollector:
                 r"(?is)<(h[2-5]|a|li)[^>]*>\s*([^<]{6,70})\s*</\1>", _strip_code(chtml)
             ):
                 t = re.sub(r"\s+", " ", m.group(2)).strip()
-                if re.search(r"\b(hiring|apply|position|opening|wanted|"
-                             r"technician|installer|sales|manager|foreman|"
-                             r"estimator|crew|representative)\b", t, re.I):
-                    if t.lower() not in [r.lower() for r in roles]:
-                        roles.append(t)
+                if (re.search(r"\b(hiring|apply|position|opening|wanted|"
+                 r"technician|installer|sales|manager|foreman|"
+                 r"estimator|crew|representative)\b", t, re.IGNORECASE)
+                    and t.lower() not in [r.lower() for r in roles]):
+                    roles.append(t)
                 if len(roles) >= 3:
                     break
             for r in roles:
@@ -982,7 +1075,7 @@ class ProfileCollector:
             return False
         try:
             return await self.state.search_hit(company_id, code)
-        except Exception:
+        except (sqlite3.Error, OSError, ValueError, TypeError):
             return False
 
     async def _own_hit_page(self, company_id: str, domain: str, site: str) -> str:
@@ -990,7 +1083,7 @@ class ProfileCollector:
         site and isn't the homepage; "" otherwise. Never someone else's site."""
         try:
             company = await self.state.get_company(company_id)
-        except Exception:
+        except (sqlite3.Error, OSError):
             return ""
         url = (getattr(company, "source_url", "") or "").strip()
         parsed = urlparse(url)
@@ -1041,13 +1134,13 @@ class ProfileCollector:
     def detect_tech(self, html: str) -> list[str]:
         found = []
         for name, patterns in TECH_FINGERPRINTS.items():
-            if any(re.search(p, html, re.I) for p in patterns):
+            if any(re.search(p, html, re.IGNORECASE) for p in patterns):
                 found.append(name)
         return sorted(found)
 
     @staticmethod
     def _any(html: str, patterns) -> bool:
-        return any(re.search(p, html, re.I) for p in patterns)
+        return any(re.search(p, html, re.IGNORECASE) for p in patterns)
 
     def detect_people(self, html: str, domain: str = "", site_name: str = "") -> list[dict]:
         """Names + titles from a team page. Conservative on purpose.
@@ -1059,7 +1152,10 @@ class ProfileCollector:
         customer quoted as "Founder at Quillnest") are rejected.
         """
         from sellbird.collectors.people import (
-            drop_quoted, people_from_lines, split_person_name, title_names_other_org,
+            drop_quoted,
+            people_from_lines,
+            split_person_name,
+            title_names_other_org,
         )
 
         text_html = _strip_code(drop_quoted(nfc(html)))
@@ -1105,7 +1201,7 @@ class ProfileCollector:
             if name.lower() in seen or len(name) > 45:
                 continue
             # Reject obvious non-names
-            if re.search(r"\d|@|\bthe\b|\bour\b|\bwe\b", name, re.I):
+            if re.search(r"\d|@|\bthe\b|\bour\b|\bwe\b", name, re.IGNORECASE):
                 continue
             # Reject headings that merely LOOK like names. Every token must be
             # plausibly a name part; one business word disqualifies the whole
@@ -1134,9 +1230,15 @@ class ProfileCollector:
     async def profile_company(self, company_id: str, domain: str) -> list[dict]:
         """Collect every confirmed profile signal for one business."""
         obs: list[dict] = []
+        deadline = asyncio.get_running_loop().time() + self.company_timeout
         domain = domain.lower().replace("www.", "").strip("/")
+        self.outcomes[company_id] = {
+            "reachable": False, "identity_status": "unknown",
+            "contact_count": 0, "source_url": f"https://{domain}", "error": "",
+        }
         if any(domain == d or domain.endswith("." + d) for d in YC_OWNED_DOMAINS):
             # YC's own sites forbid scraping; they're never a prospect anyway.
+            self.outcomes[company_id]["error"] = "excluded_domain"
             return obs
 
         def add(code, *, num=None, text="", conf=1.0, url=""):
@@ -1149,15 +1251,91 @@ class ProfileCollector:
             })
 
         site, home = await self._resolve_site(domain)
+        self.outcomes[company_id] = {
+            "reachable": bool(home), "identity_status": "unknown",
+            "contact_count": 0, "source_url": site or f"https://{domain}", "error": "",
+        }
         if not home:
             # A failure IS an observation — silent failures look like clean results.
             if domain in self.challenged:
                 logger.info(f"profile: {domain} answered with a bot challenge (challenged, not unreachable)")
             else:
                 logger.info(f"profile: {domain} unreachable")
+            failures = [reason for url, reason in self.fetch_errors.items()
+                        if (urlparse(url).hostname or "").removeprefix("www.") == domain]
+            self.outcomes[company_id]["error"] = (
+                "bot_challenge" if domain in self.challenged else
+                "website_unreachable:" + (failures[-1] if failures else "no_content"))
             return obs
         self.site_names[company_id] = site_name_from_html(home, domain)
+        context = self.company_context.get(company_id, {})
+        identity_pages = [home]
+        if self.local_business:
+            relevance = local_identity(home, context.get("industry", ""),
+                                       context.get("query_location") or context.get("location", ""))
+            self.outcomes[company_id]["identity_status"] = relevance
+            if relevance == "rejected":
+                return obs
 
+        contacts = []
+        if self.wants("BUSINESS_CONTACT") or self.wants("CONTACT_FORM_URL"):
+            contacts = extract_contacts(home, site, self.country_code)
+            links = [f["value"] for f in contacts if f["kind"] == "contact_page"][:2]
+            if not links and (self.local_business and relevance != "relevant" or
+                              not any(f["kind"] in ("email", "phone", "contact_form") for f in contacts)):
+                links = [site + path for path in BUSINESS_CONTACT_PATHS]
+            for link in links:
+                content = await self._get(link)
+                if content and content != home:
+                    identity_pages.append(content)
+                    contacts.extend(extract_contacts(content, link, self.country_code))
+                    if not any(f["kind"] == "contact_page" and f["value"] == link for f in contacts):
+                        contacts.append({"kind": "contact_page", "value": link,
+                                         "raw": link, "evidence_url": link})
+                    if len(links) > 2:
+                        break
+            unique = {(f["kind"], f["value"]): f for f in contacts}
+            contacts = list(unique.values())
+            public = [f for f in contacts if f["kind"] in ("phone", "email", "contact_form", "address")]
+            self.outcomes[company_id]["contact_count"] = len(public) if self.wants("BUSINESS_CONTACT") else 0
+            if self.wants("BUSINESS_CONTACT"):
+                for finding in contacts:
+                    add("BUSINESS_CONTACT", text=json.dumps(finding), url=finding["evidence_url"])
+            if self.local_business:
+                addresses = " ".join(html_escape(f["value"]) for f in contacts if f["kind"] == "address")
+                relevance = local_identity("\n".join(identity_pages) + f"<address>{addresses}</address>",
+                                           context.get("industry", ""),
+                                           context.get("query_location") or context.get("location", ""))
+                self.outcomes[company_id]["identity_status"] = (
+                    "validated" if relevance == "relevant" and public else
+                    "review" if relevance == "relevant" else relevance)
+
+        if any(error == "request_budget_exhausted" for url, error in self.fetch_errors.items()
+               if (urlparse(url).hostname or "").removeprefix("www.") == domain):
+            self.outcomes[company_id]["error"] = "request_budget_exhausted"
+        if not self.local_business:
+            await self._additional_signals(company_id, domain, site, home, contacts, add)
+            if any(error == "request_budget_exhausted" for url, error in self.fetch_errors.items()
+                   if (urlparse(url).hostname or "").removeprefix("www.") == domain):
+                self.outcomes[company_id]["error"] = "request_budget_exhausted"
+            return obs
+
+        token = _optional_profile.set(True)
+        try:
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time() - 1.0)
+            async with asyncio.timeout(min(20.0, remaining)):
+                await self._additional_signals(company_id, domain, site, home, contacts, add)
+        except (OptionalProfileBudgetExhausted, TimeoutError) as exc:
+            reason = ("optional_request_budget_exhausted" if isinstance(exc, OptionalProfileBudgetExhausted)
+                      else "optional_deadline_exceeded")
+            if not self.outcomes[company_id]["error"]:
+                self.outcomes[company_id]["error"] = reason
+            logger.info("profile optional signals incomplete: %s (%s)", domain, reason)
+        finally:
+            _optional_profile.reset(token)
+        return obs
+
+    async def _additional_signals(self, company_id, domain, site, home, contacts, add):
         # Ads (they are spending TODAY — the strongest budget signal here)
         add("RUNNING_GOOGLE_ADS", num=1 if self._any(home, GOOGLE_ADS) else 0)
         add("RUNNING_META_ADS", num=1 if self._any(home, META_PIXEL) else 0)
@@ -1168,7 +1346,7 @@ class ProfileCollector:
             add("TECH_STACK", text=", ".join(tech))
 
         # Structured data gap
-        has_schema = bool(re.search(r'application/ld\+json', home, re.I)
+        has_schema = bool(re.search(r'application/ld\+json', home, re.IGNORECASE)
                           and re.search(r'"@type"', home))
         add("NO_SCHEMA_MARKUP", num=0 if has_schema else 1)
 
@@ -1249,8 +1427,9 @@ class ProfileCollector:
                           robots)
                 for bot in AI_CRAWLERS
             )
-            add("BLOCKS_AI_CRAWLERS", num=1 if blocked else 0,
-                url=f"{site}/robots.txt")
+            if robots:
+                add("BLOCKS_AI_CRAWLERS", num=1 if blocked else 0,
+                    url=f"{site}/robots.txt")
 
         # sitemap.xml → size + content freshness
         if self.wants("SITE_PAGE_COUNT") or self.wants("BLOG_STALE"):
@@ -1264,7 +1443,7 @@ class ProfileCollector:
                     if dates:
                         newest = max(dates)
                         try:
-                            age = (datetime.now(timezone.utc).date()
+                            age = (datetime.now(UTC).date()
                                    - datetime.strptime(newest, "%Y-%m-%d").date()).days
                             add("BLOG_STALE", num=age, text=f"newest content {newest}",
                                 url=f"{site}/sitemap.xml")
@@ -1273,12 +1452,9 @@ class ProfileCollector:
 
         # contact form — reaches the business without needing an email at all
         if self.wants("CONTACT_FORM_URL"):
-            if re.search(r"(?is)<form\b", _strip_code(home)):
-                add("CONTACT_FORM_URL", text=site, url=site)
-            else:
-                curl, chtml = await self._first_present(site, CONTACT_PATHS)
-                if chtml and re.search(r"(?is)<form\b", _strip_code(chtml)):
-                    add("CONTACT_FORM_URL", text=curl, url=curl)
+            for finding in contacts:
+                if finding["kind"] == "contact_form":
+                    add("CONTACT_FORM_URL", text=finding["value"], url=finding["evidence_url"])
 
         # open roles → hiring intent. The job-board feed when their site
         # links one (titles, departments and dates for every role), else
@@ -1287,7 +1463,9 @@ class ProfileCollector:
         if self.wants("HIRING_ROLE") or self.wants("OPEN_ROLES"):
             try:
                 await self._hiring(site, home, domain, add)
-            except Exception as e:
+            except OptionalProfileBudgetExhausted:
+                raise
+            except (ValueError, TypeError, OSError) as e:
                 logger.info(f"profile: {domain} open roles unread: {type(e).__name__}: {e}")
 
         # team page → people
@@ -1304,8 +1482,6 @@ class ProfileCollector:
                         add("DECISION_MAKER_TITLE",
                             text=f"{label} — {person['title']}", url=turl)
 
-        return obs
-
     async def _improve_name(self, company: dict, domain: str):
         """Replace a name the domain doesn't back up ("Denver, CO | HOA
         Management Firm") or one merely derived from the domain ("Grow With
@@ -1317,48 +1493,172 @@ class ProfileCollector:
         if not better or better == current or (
                 name_matches_domain(current, domain) and not fallback):
             return
-        try:
-            await self.state.rename_company(company["id"], better)
-            logger.info(f"profile: {domain} named '{better}' (was '{current}')")
-        except Exception as e:
-            logger.debug(f"rename_company failed for {domain}: {e}")
+        await self.state.rename_company(company["id"], better)
+        logger.info("profile: company name improved from homepage evidence")
+
+    async def _record_profile_evidence(
+        self, company: dict, domain: str, observations: list[dict],
+    ) -> None:
+        record = getattr(self.state, "record_company_profile", None)
+        if record is None:
+            return
+        outcome = self.outcomes.get(company["id"], {})
+        homepage = str(outcome.get("source_url") or f"https://{domain}")
+        home = self.pages.get(homepage, "")
+        observed_at = datetime.now(UTC).isoformat()
+        facts = []
+        site_name = str(self.site_names.get(company["id"]) or "")
+        name_excerpt = _evidence_excerpt(home, site_name)
+        if site_name and name_excerpt:
+            facts.append({
+                "fact_key": "company_name", "value": site_name,
+                "classification": "verified", "source_url": homepage,
+                "source_title": _page_title(home), "source_excerpt": name_excerpt,
+                "observed_at": observed_at, "verified_at": observed_at,
+                "confidence": 0.9, "source_reliability": "official_primary",
+                "source_available": True, "is_explicit": True,
+                "extraction_method": "profile_homepage_extraction",
+            })
+        description = _meta_description(home)
+        if description:
+            facts.append({
+                "fact_key": "company_description", "value": description,
+                "classification": "verified", "source_url": homepage,
+                "source_title": _page_title(home), "source_excerpt": description,
+                "observed_at": observed_at, "verified_at": observed_at,
+                "confidence": 0.95, "source_reliability": "official_primary",
+                "source_available": True, "is_explicit": True,
+                "extraction_method": "meta_description_extraction",
+            })
+
+        fact_types = {
+            "CONTACT_FOUND": "contact_person",
+            "DECISION_MAKER_TITLE": "contact_person",
+            "TECH_STACK": "technology",
+            "HIRING_ROLE": "hiring_role",
+            "FUNDING_ROUND": "funding_round",
+            "BUSINESS_CONTACT": "contact_information",
+        }
+        for observation in observations:
+            code = observation.get("signal_code")
+            fact_type = fact_types.get(code)
+            if not fact_type:
+                continue
+            value = observation.get("value_text") or observation.get("value_num")
+            if code == "BUSINESS_CONTACT":
+                try:
+                    value = json.loads(value or "{}").get("value")
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            source_url = str(observation.get("evidence_url") or homepage)
+            source_html = self.pages.get(source_url, "")
+            excerpt = _evidence_excerpt(source_html, str(value or ""))
+            if not value or not excerpt:
+                continue
+            facts.append({
+                "fact_key": fact_type, "value": value,
+                "classification": "verified", "source_url": source_url,
+                "source_title": _page_title(source_html),
+                "source_excerpt": excerpt, "observed_at": observed_at,
+                "verified_at": observed_at,
+                "confidence": observation.get("confidence", 0.8),
+                "source_reliability": "official_primary",
+                "source_available": True, "is_explicit": True,
+                "extraction_method": "profile_page_text_match",
+            })
+        if facts:
+            await record(
+                company["id"],
+                {
+                    "name": site_name or company.get("name", ""),
+                    "domain": domain,
+                    "source_url": homepage,
+                    "observed_at": observed_at,
+                },
+                facts, source="official_website", source_url=homepage,
+                actor_id="profile_collector",
+            )
 
     async def _mark_checked(self, company_id: str):
-        try:
-            await self.state.mark_company_profiled(company_id)
-        except Exception as e:
-            logger.debug(f"mark_company_profiled failed for {company_id}: {e}")
+        await self.state.mark_company_profiled(company_id)
 
-    async def run(self, companies: list[dict], run_id: str = "") -> int:
+    async def run(self, companies: list[dict], run_id: str = "",
+                  progress_callback=None, continue_callback=None) -> int:
         """Profile many businesses, flushing observations after each one.
 
         Flush-per-item is deliberate: the observations are the asset, and a
         long run that dies must not take them with it.
         """
         total = 0
-        for company in companies:
+        semaphore = asyncio.Semaphore(self.concurrency)
+
+        async def one(company):
+            nonlocal total
             domain = (company.get("domain") or "").strip()
             if not domain:
-                continue
+                return
+            if continue_callback and not await continue_callback(company["id"]):
+                return
+            async with semaphore:
+                if continue_callback and not await continue_callback(company["id"]):
+                    return
+                await visit(company, domain)
+
+        async def visit(company, domain):
+            nonlocal total
+            self.company_context[company["id"]] = company
+            attempt_id = await self.state.start_profile_attempt(company["id"], run_id)
+            status, n = "failed", 0
+            outcome = {"reachable": False, "identity_status": "unknown",
+                       "contact_count": 0, "source_url": "", "error": ""}
             try:
-                obs = await self.profile_company(company["id"], domain)
-            except Exception as e:
-                logger.warning(f"profile failed for {domain}: {e}")
-                await self._mark_checked(company["id"])
-                continue
-            # Marked regardless of outcome — an unreachable site still counts
-            # as checked, or the same handful gets retried every cycle
-            # forever instead of rotating through the rest of the backlog.
-            await self._mark_checked(company["id"])
-            await self._improve_name(company, domain)
-            if obs:
-                total += await self.state.add_observations(obs, run_id=run_id)
-                logger.info(f"profile: {domain} → {len(obs)} observation(s)")
-            await asyncio.sleep(random.uniform(0.4, 1.2))
+                async with asyncio.timeout(self.company_timeout):
+                    obs = await self.profile_company(company["id"], domain)
+                    outcome.update(self.outcomes.get(company["id"], {}))
+                    if obs:
+                        n = await self.state.add_observations(obs, run_id=run_id)
+                        total += n
+                    await self._record_profile_evidence(company, domain, obs or [])
+                    await self._improve_name(company, domain)
+                    if self.wants("BUSINESS_CONTACT"):
+                        phones = [json.loads(o["value_text"])["value"] for o in obs
+                                  if o["signal_code"] == "BUSINESS_CONTACT"
+                                  and json.loads(o["value_text"])["kind"] == "phone"]
+                        if phones:
+                            await self.state.store_company_phone(company["id"], phones[0])
+                    if outcome["reachable"]:
+                        incomplete_core = bool(outcome["error"]) and not (
+                            self.local_business and outcome["identity_status"] == "validated"
+                            and outcome["error"] in (
+                                "optional_request_budget_exhausted", "optional_deadline_exceeded"))
+                        status = "review" if incomplete_core or (
+                            self.local_business and outcome["identity_status"] != "validated"
+                        ) or not obs else "completed"
+            except asyncio.CancelledError:
+                status = "cancelled"
+                outcome.update(self.outcomes.get(company["id"], {}))
+                outcome["error"] = "cancelled"
+                raise
+            except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+                outcome.update(self.outcomes.get(company["id"], {}))
+                outcome["error"] = type(exc).__name__
+                logger.warning("profile company failed (%s)", type(exc).__name__)
+            finally:
+                await asyncio.shield(self.state.complete_profile_attempt(
+                    attempt_id, status=status, observations=n, **outcome))
+                if progress_callback:
+                    await progress_callback(company["id"], status, n)
+
+        async with asyncio.TaskGroup() as group:
+            for company in companies:
+                group.create_task(one(company))
         return total
 
 
-async def profile_companies(state, companies: list[dict], config=None) -> tuple[int, str]:
+async def profile_companies(state, companies: list[dict], config=None, *,
+                            discovery_run_id: str = "",
+                            progress_callback=None,
+                            continue_callback=None) -> tuple[int, str]:
     """Convenience entry point: opens a run, profiles, closes the run.
 
     ``config`` supplies the roles that count as hiring intent
@@ -1374,14 +1674,46 @@ async def profile_companies(state, companies: list[dict], config=None) -> tuple[
             "(nothing is collected until you choose what matters)."
         )
         return 0, ""
-    run_id = await state.start_run("profile", provider="http")
+    run_id = await state.start_run("profile", provider="http", params={
+        "companies": len(companies), "discovery_run_id": discovery_run_id})
+    collector = None
+
+    async def heartbeat():
+        while True:
+            await state.heartbeat_run(run_id)
+            await asyncio.sleep(15)
+
     try:
         keywords = role_keywords(getattr(config, "icp", None))
-        async with ProfileCollector(state, confirmed, role_keywords=keywords) as collector:
-            n = await collector.run(companies, run_id=run_id)
-        await state.finish_run(run_id, records=n, cost_usd=0.0)
+        async with asyncio.TaskGroup() as tasks:
+            pulse = tasks.create_task(heartbeat())
+            try:
+                async with ProfileCollector(state, confirmed, role_keywords=keywords, config=config) as collector:
+                    if progress_callback is None and continue_callback is None:
+                        n = await collector.run(companies, run_id=run_id)
+                    else:
+                        n = await collector.run(
+                            companies, run_id=run_id,
+                            progress_callback=progress_callback,
+                            continue_callback=continue_callback)
+            finally:
+                pulse.cancel()
+        await state.record_run_usage(run_id, {"http_requests": collector.request_total})
+        attempts = await state.get_profile_attempts(run_id=run_id, limit=len(companies))
+        status = "partial" if any(a["status"] in ("failed", "review") for a in attempts) else "completed"
+        if attempts and all(a["status"] == "failed" for a in attempts):
+            status = "failed"
+        await state.finish_run(run_id, status=status, records=n, cost_usd=0.0,
+                               error="Some websites failed or need review" if status != "completed" else "")
         return n, run_id
-    except Exception as e:
-        await state.finish_run(run_id, status="failed", error=str(e))
+    except asyncio.CancelledError:
+        if collector is not None:
+            await asyncio.shield(state.record_run_usage(
+                run_id, {"http_requests": collector.request_total}))
+        await asyncio.shield(state.finish_run(run_id, status="cancelled", error="Profiling cancelled"))
         raise
-
+    except Exception as e:
+        if collector is not None:
+            await state.record_run_usage(run_id, {"http_requests": collector.request_total})
+        await state.finish_run(run_id, status="failed", error=type(e).__name__)
+        raise

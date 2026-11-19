@@ -226,7 +226,7 @@ def _probe_help(executable: str) -> str:
             [executable, "--help"],
             cwd=cwd, env=runtime_env(cwd), stdin=subprocess.DEVNULL,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=HELP_TIMEOUT_SECONDS,
+            timeout=HELP_TIMEOUT_SECONDS, check=False,
         )
     out.check_returncode()
     return (out.stdout or "") + (out.stderr or "")

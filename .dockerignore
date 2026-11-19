@@ -3,12 +3,14 @@
 **
 !Dockerfile
 !requirements.txt
-!sellbird.yaml
 !sellbird/
 !sellbird/**
 !prompts/
 !prompts/**
 !skills/
 !skills/**
+!deploy/
+!deploy/rflow/
+!deploy/rflow/entrypoint.py
 **/__pycache__
 **/*.pyc

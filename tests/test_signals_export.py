@@ -6,11 +6,11 @@ import tempfile
 import pytest
 import pytest_asyncio
 
-from sellbird.state import StateManager
+from sellbird.export import CSV_COLUMNS, collect_prospects, export_prospects_csv, to_csv
+from sellbird.integrations.tech_detect import detect_tech
 from sellbird.models.company import Company
 from sellbird.models.prospect import Prospect
-from sellbird.integrations.tech_detect import detect_tech
-from sellbird.export import collect_prospects, export_prospects_csv, to_csv, CSV_COLUMNS
+from sellbird.state import StateManager
 
 
 @pytest_asyncio.fixture

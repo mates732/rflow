@@ -30,6 +30,19 @@ your explicit choice.
 4. **Ramp slowly** — 10–20/day per inbox, adding ~5/day. The `max_daily_sends: 50` default is a ceiling, not a target. Set `channels.email.warmup.start_date` and Sellbird does this for you (Gmail, Microsoft, SMTP; Instantly has its own warmup): no cold email for `min_days`, then a cold-email cap that climbs by `daily_increase` a day. Replies always go out.
 5. **Watch bounces.** Above ~3%, stop and fix list quality. Sellbird trips its own kill switch past your configured threshold.
 
+The Inbox records DSN bounce classes when the message exposes an SMTP status:
+5.x.x is treated as a hard bounce, 4.x.x as a soft bounce, and unclassified
+bounces remain unknown. Hard and unknown bounces invalidate and suppress the
+address. A soft bounce cancels already queued mail and requires review without
+permanently suppressing the address. The rolling 30-day counts and bounce rate
+are available from `/api/operator/status`; once at least ten messages are in
+that window, a rate above `channels.email.max_bounce_rate` engages the global
+sending pause. The configured mail providers do not currently expose a
+complaint-feedback feed, so complaint rate is reported as unavailable rather
+than as zero. A DNS/warmup check is a point-in-time observation, not proof of
+inbox placement or future deliverability; no live DNS or mailbox check is
+implied by this documentation.
+
 *None of this is legal advice. Sending at scale or into regulated industries? Talk to a lawyer.*
 
 ### Warmup with TrulyInbox

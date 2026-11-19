@@ -165,7 +165,7 @@ async def prompt_for(state, company_id):
 
 
 @pytest.mark.asyncio
-async def test_the_findings_are_in_the_personal_email_prompt(state):
+async def test_the_findings_are_in_the_personal_email_prompt(state, approved_product_knowledge):
     cid = await company_with(state, NO_SCHEMA_MARKUP=1, BLOCKS_AI_CRAWLERS=1)
     prompt = await prompt_for(state, cid)
     assert "Site checks" in prompt
@@ -174,7 +174,7 @@ async def test_the_findings_are_in_the_personal_email_prompt(state):
 
 
 @pytest.mark.asyncio
-async def test_a_company_with_no_findings_adds_no_section(state):
+async def test_a_company_with_no_findings_adds_no_section(state, approved_product_knowledge):
     cid = await company_with(state, NO_SCHEMA_MARKUP=0)
     assert "Site checks" not in await prompt_for(state, cid)
 
@@ -189,7 +189,7 @@ def test_the_setting_is_on_by_default():
 
 
 @pytest.mark.asyncio
-async def test_switched_off_the_writer_never_sees_the_findings(state):
+async def test_switched_off_the_writer_never_sees_the_findings(state, approved_product_knowledge):
     cid = await company_with(state, NO_SCHEMA_MARKUP=1)
     pid = await state.add_prospect(Prospect(
         first_name="Ana", last_name="Doe", title="Owner", company="Acme",
@@ -205,7 +205,7 @@ async def test_switched_off_the_writer_never_sees_the_findings(state):
 
 
 @pytest.mark.asyncio
-async def test_a_config_without_the_setting_keeps_it_on(state):
+async def test_a_config_without_the_setting_keeps_it_on(state, approved_product_knowledge):
     cid = await company_with(state, NO_SCHEMA_MARKUP=1)
     assert "Site checks" in await prompt_for(state, cid)
 
@@ -214,7 +214,7 @@ async def test_a_config_without_the_setting_keeps_it_on(state):
 
 
 @pytest.mark.asyncio
-async def test_the_company_location_reaches_the_prompt(state):
+async def test_the_company_location_reaches_the_prompt(state, approved_product_knowledge):
     cid = await state.add_company(
         Company(name="Acme", domain="acme.example", location="Exampleville, Testland"))
     assert "- Location: Exampleville, Testland" in await prompt_for(state, cid)

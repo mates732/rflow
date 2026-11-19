@@ -16,10 +16,11 @@ import functools
 import inspect
 import logging
 import sys
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Awaitable, Callable
+from typing import Annotated
 from urllib.parse import quote
 
 import httpx

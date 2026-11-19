@@ -11,8 +11,8 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
-from pathlib import Path
 
 from sellbird.state import StateManager
 
@@ -24,6 +24,7 @@ from sellbird.workspace_home import current_home
 
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
 SKILLS_DIR = PROJECT_ROOT / "skills"
+UNREVIEWED_FACT_SKILLS = frozenset({"product_knowledge", "competitive_intel"})
 
 # Subprocess safety limits
 DEFAULT_TIMEOUT_SECONDS = 300  # a single Claude call should never hang forever
@@ -97,14 +98,25 @@ def _read_knowledge(folder: str, name: str) -> str:
 
 
 class Brain:
-    def __init__(self, state: StateManager, brain_config=None, transport=None):
+    def __init__(
+        self,
+        state: StateManager,
+        brain_config=None,
+        transport=None,
+        budget_manager=None,
+    ):
         """``transport``, when given, replaces the Claude and Codex CLIs: an
         ``async transport(prompt, *, agent, task, timeout, expect_json) -> str``
         that returns the model's text ("" on failure). It may carry a
         ``paused_reason`` attribute (str) to pause calls the way a usage limit
         does. This is the public seam a server running Sellbird for others
         (the hosted product's API brain) plugs into, instead of overriding
-        ``think``."""
+        ``think``.
+
+        ``budget_manager`` enforces preflight budget reservation and post-call
+        reconciliation for every paid model call. When None, paid calls fail
+        closed and are not sent.
+        """
         from sellbird.config import BrainConfig
 
         self.state = state
@@ -112,7 +124,16 @@ class Brain:
         self.config = brain_config or BrainConfig()
         self.provider = self.config.provider
         self.model = self.config.model
+        self.model_id = self.config.model_id
+        self.model_label = self.config.model_label
+        self.pricing_verified = self.config.pricing_verified
+        self.pricing_source = self.config.pricing_source
+        self.pricing_effective = self.config.pricing_effective
+        self.config_version = self.config.config_version
         self.codex = None
+        self.budget_manager = budget_manager
+        self._think_lock: asyncio.Lock | None = None
+        self._current_reservation_id: str | None = None
         # Whether the last think_json got no reply at all (an outage, logout,
         # rate limit or timeout), as opposed to a reply that wasn't valid
         # JSON. Callers that count model failures must not count outages.
@@ -127,7 +148,7 @@ class Brain:
         if self.provider == "codex":
             from sellbird.codex import CodexClient, CodexQuotaClient
             self.codex = CodexClient(
-                model=self.model, reasoning_effort=self.config.reasoning_effort
+                model=self.paid_model_id, reasoning_effort=self.config.reasoning_effort
             )
             self.quota = CodexQuotaClient(self.codex)
         else:
@@ -138,6 +159,26 @@ class Brain:
     @property
     def provider_label(self) -> str:
         return PROVIDER_LABELS[self.provider]
+
+    @property
+    def paid_model_id(self) -> str:
+        """Model ID used for paid calls: explicit model_id if set, else legacy alias.
+
+        Paid calls are blocked when model_id is empty (fail-closed), so this
+        always returns an explicit model ID by the time it's used for a paid call.
+        """
+        return self.model_id or self.model
+
+    async def _max_output_tokens(self) -> int | None:
+        """Maximum output tokens for a single call, from budget config or 4096 default."""
+        default_cap = 4096
+        if self.budget_manager is None:
+            return default_cap
+        try:
+            config = await self.budget_manager.get_budget_config()
+            return config.max_output_tokens or default_cap
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            return default_cap
 
     @property
     def paused_reason(self) -> str:
@@ -183,7 +224,7 @@ class Brain:
                 await self._mark_unavailable(e)
                 return self.unavailable
             return str(e)  # transient: skip this cycle, check again next time
-        except Exception as e:
+        except (ValueError, TypeError) as e:
             return f"Codex preflight failed unexpectedly ({type(e).__name__})."
         if self.unavailable:
             await self._mark_available()
@@ -195,7 +236,7 @@ class Brain:
             self._status_synced = True
             try:
                 stored = parse_brain_status(await self.state.get_setting(BRAIN_STATUS_KEY))
-            except Exception:
+            except (sqlite3.Error, OSError):
                 stored = {}
             until = stored.get("until")
             if (stored.get("status") == "paused" and stored.get("kind") == "usage_limit"
@@ -269,10 +310,54 @@ class Brain:
                 "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 **extra,
             }))
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.warning(f"Failed to record brain status: {e}")
 
+    async def _reconcile_reservation(
+        self,
+        actual_cost_usd: float | None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+    ) -> None:
+        reservation_id = self._current_reservation_id
+        if reservation_id is None or self.budget_manager is None:
+            return
+        self._current_reservation_id = None
+        try:
+            await self.budget_manager.reconcile(
+                reservation_id,
+                actual_cost_usd,
+                self._current_input_tokens if input_tokens is None else input_tokens,
+                self._current_output_tokens if output_tokens is None else output_tokens,
+            )
+        except (sqlite3.Error, OSError, ValueError, TypeError) as e:
+            logger.warning(f"Failed to reconcile budget reservation: {e}")
+
     async def think(
+        self,
+        prompt: str,
+        session_id: str | None = None,
+        expect_json: bool = False,
+        timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        agent: str = "",
+        task: str = "",
+    ) -> str:
+        """Serialize provider work with its budget reservation and accounting."""
+        if self._think_lock is None:
+            self._think_lock = asyncio.Lock()
+        async with self._think_lock:
+            return await self._think_unlocked(
+                prompt,
+                session_id=session_id,
+                expect_json=expect_json,
+                timeout=timeout,
+                max_retries=max_retries,
+                agent=agent,
+                task=task,
+            )
+
+    async def _think_unlocked(
         self,
         prompt: str,
         session_id: str | None = None,
@@ -290,15 +375,95 @@ class Brain:
 
         ``agent``/``task`` label the call in the usage_events ledger so the
         dashboard can attribute tokens and cost to specific work.
+
+        When a ``budget_manager`` is configured, a preflight reservation is
+        made before the call. If the reservation is denied (budget exhausted,
+        unknown pricing under strict policy, call-count limit, or no budget
+        manager at all), the call is not made and ``""`` is returned. Retries
+        are reserved up front; failed or unreported usage consumes that full
+        reservation conservatively.
+
+        Paid AI calls are BLOCKED by default: when ``budget_manager`` is None
+        (no cost control layer attached), every paid provider call is refused.
         """
+        # ── Preflight budget reservation ────────────────────────────────
+        self._current_reservation_id = None
+        if self.provider == "codex" and self.paused_reason:
+            logger.debug(f"Codex call skipped: {self.paused_reason}")
+            return ""
+        if self.budget_manager is None:
+            # No cost control layer: fail-closed — block all paid calls.
+            logger.warning(
+                f"No CostControlManager attached to Brain ({self.provider}/{self.paid_model_id}) "
+                f"({agent}/{task}): paid call blocked."
+            )
+            return ""
+
+        # Explicit model ID required for paid operations. The legacy alias
+        # alone cannot authorize a paid call.
+        if not self.model_id:
+            logger.warning(
+                f"No explicit model ID configured ({self.provider}/{self.model}) "
+                f"({agent}/{task}): paid call blocked. Set brain.model_id to a "
+                f"specific model identifier."
+            )
+            return ""
+
+        # Pricing must be verified before any paid call.
+        if not self.pricing_verified:
+            logger.warning(
+                f"Pricing not verified for {self.provider}/{self.paid_model_id} "
+                f"({agent}/{task}): paid call blocked."
+            )
+            return ""
+
+        # Estimate the maximum possible cost: bounded output tokens,
+        # priced input + output. Unknown pricing under strict policy
+        # means we cannot bound the call, so we refuse.
+        model_id = self.paid_model_id
+        pricing = await self.budget_manager.get_pricing(self.provider, model_id, require_exact=True)
+        max_out = await self._max_output_tokens()
+        input_tok = len(prompt) // 4  # rough upper-bound estimate
+        output_tok = max_out or 4096
+        max_attempts = max_retries + 1 if self.transport is None else 1
+        self._current_input_tokens = input_tok * max_attempts
+        self._current_output_tokens = output_tok * max_attempts
+        estimated_cost, _certainty = self.budget_manager.estimate_cost(
+            pricing, input_tok, output_tok
+        )
+        if estimated_cost is not None:
+            estimated_cost *= max_attempts
+        reservation_id = await self.budget_manager.reserve(
+            job_id=session_id or "",
+            company_id="",
+            provider=self.provider,
+            model=model_id,
+            estimated_cost_usd=estimated_cost,
+            max_output_tokens=max_out,
+            input_tokens=self._current_input_tokens,
+            output_tokens=self._current_output_tokens,
+        )
+        if reservation_id is None:
+            logger.warning(
+                f"Budget reservation denied for {self.provider}/{model_id} "
+                f"({agent}/{task}): call not made."
+            )
+            return ""
+        self._current_reservation_id = reservation_id
+
         if self.transport is not None:
-            return await self._think_transport(prompt, expect_json=expect_json,
-                                               timeout=timeout, agent=agent, task=task)
+            result = await self._think_transport(
+                prompt, expect_json=expect_json, timeout=timeout, agent=agent, task=task
+            )
+            await self._reconcile_reservation(None)
+            return result
         if self.provider == "codex":
-            return await self._think_codex(
+            result = await self._think_codex(
                 prompt, session_id=session_id, timeout=timeout,
                 max_retries=max_retries, agent=agent, task=task,
             )
+            await self._reconcile_reservation(None)
+            return result
 
         from sellbird import claude_runtime
 
@@ -309,13 +474,14 @@ class Brain:
         except claude_runtime.ClaudeRuntimeError as e:
             logger.error(f"Claude call not sent: {e}")
             await self._mark_unavailable(e)
+            await self._reconcile_reservation(None)
             return ""
         if self.unavailable:
             await self._mark_available()
 
         # The prompt always travels on stdin: argv is visible to other local
         # users, Windows caps it at ~32k chars, and .cmd shims re-parse it.
-        cmd = claude_runtime.build_command(executable, self.model, session_id)
+        cmd = claude_runtime.build_command(executable, model_id, session_id)
 
         logger.debug(f"Brain call (session={session_id}): {prompt[:100]}...")
 
@@ -350,7 +516,7 @@ class Brain:
                             process.communicate(prompt.encode("utf-8")),
                             timeout=timeout,
                         )
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         logger.error(
                             f"Claude call timed out after {timeout:.0f}s. Killing process.")
                         try:
@@ -371,7 +537,7 @@ class Brain:
                         try:
                             await asyncio.wait_for(process.wait(),
                                                    timeout=KILL_REAP_SECONDS)
-                        except Exception as e:
+                        except (TimeoutError, OSError) as e:
                             logger.warning(f"Claude child not reaped on shutdown: {e!r}")
                         raise
                 if stdout is None:
@@ -389,6 +555,7 @@ class Brain:
                             "Non-retryable Claude error (auth). "
                             "Run 'claude login' and restart Sellbird."
                         )
+                        await self._reconcile_reservation(None)
                         return ""
                     continue  # retry transient failures
 
@@ -398,14 +565,25 @@ class Brain:
                 # Usage accounting must never break the response path.
                 try:
                     await self.state.increment_usage()
-                except Exception as e:
+                except (sqlite3.Error, OSError) as e:
                     logger.warning(f"Failed to record usage counter: {e}")
                 try:
                     await self._record_usage(payload, agent=agent, task=task,
                                              label=session_id or "")
-                except Exception as e:
+                except (sqlite3.Error, OSError) as e:
                     logger.warning(f"Failed to record usage event: {e}")
-
+                actual_cost = None
+                if isinstance(payload, dict):
+                    model_usage = payload.get("modelUsage")
+                    if isinstance(model_usage, dict):
+                        total = sum(
+                            float(value.get("costUSD") or 0)
+                            for value in model_usage.values()
+                            if isinstance(value, dict)
+                        )
+                        actual_cost = total if total > 0 else None
+                    elif isinstance(payload.get("usage"), dict):
+                        actual_cost = float(payload.get("total_cost_usd") or 0) or None
                 if payload and payload.get("is_error"):
                     # The CLI reported an API error (overloaded, rate limited)
                     # inside a successful exit. That text is not the model's
@@ -415,6 +593,11 @@ class Brain:
                     last_error = response
                     continue
 
+                await self._reconcile_reservation(
+                    actual_cost if attempt == 0 else None,
+                    input_tok,
+                    output_tok,
+                )
                 logger.debug(f"Brain response: {response[:200]}...")
                 return response
 
@@ -422,6 +605,7 @@ class Brain:
                 logger.error(
                     "Claude CLI not found. Install it: https://code.claude.com/docs/en/setup"
                 )
+                await self._reconcile_reservation(None)
                 return ""  # not retryable
             except asyncio.CancelledError:
                 # Shutting down — kill the child so it doesn't orphan
@@ -431,7 +615,7 @@ class Brain:
                     except ProcessLookupError:
                         pass
                 raise
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.error(f"Brain error: {e}")
                 last_error = str(e)
                 continue
@@ -440,6 +624,7 @@ class Brain:
             f"Brain call failed after {max_retries + 1} attempts. "
             f"Last error: {str(last_error)[:200]}"
         )
+        await self._reconcile_reservation(None)
         return ""
 
     async def _think_codex(
@@ -490,7 +675,7 @@ class Brain:
                     if invalidate:
                         invalidate()
                 return ""
-            except Exception as e:
+            except (ValueError, TypeError) as e:
                 # Not expected (the adapter reports failures as CodexError);
                 # log only the type, since messages could carry call details.
                 # CancelledError is not an Exception, so shutdown propagates.
@@ -499,13 +684,24 @@ class Brain:
 
             try:
                 await self.state.increment_usage(provider="codex")
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.warning(f"Failed to record usage counter: {e}")
             try:
                 await self._record_codex_usage(result, agent=agent, task=task,
                                                label=session_id or "")
-            except Exception as e:
+            except (sqlite3.Error, OSError) as e:
                 logger.warning(f"Failed to record usage event: {e}")
+            actual_cost = None
+            usage = getattr(result, "usage", None)
+            if isinstance(usage, dict):
+                for key in ("cost_usd", "costUSD", "cost"):
+                    if key in usage:
+                        total = float(usage[key] or 0)
+                        actual_cost = total if total > 0 else None
+                        break
+            await self._reconcile_reservation(
+                actual_cost if attempt == 0 else None
+            )
             return result.text
 
         logger.error(
@@ -657,7 +853,7 @@ class Brain:
         """
         try:
             return await self.state.get_usage_today(provider=self.provider)
-        except Exception as e:
+        except (sqlite3.Error, OSError) as e:
             logger.warning(f"Could not read usage from state: {e}")
             return 0.0
 
@@ -681,7 +877,7 @@ class Brain:
         if max_percent is not None:
             try:
                 windows = await self.quota.get_utilization()
-            except Exception as e:
+            except (ValueError, TypeError, OSError) as e:
                 logger.debug(f"Quota check errored: {e}")
                 windows = None
             if windows:
@@ -714,7 +910,7 @@ class Brain:
                 self.transport(prompt, agent=agent, task=task, timeout=timeout,
                                expect_json=expect_json),
                 timeout=timeout)
-        except Exception as e:  # the transport's failure, or the timeout
+        except (ValueError, TypeError, OSError) as e:  # the transport's failure, or the timeout
             logger.warning(f"Brain transport call failed ({agent}/{task}): {type(e).__name__}: {e}")
             return ""
         return str(text or "")
@@ -740,7 +936,13 @@ class Brain:
         return template
 
     def load_skill(self, skill_name: str) -> str:
-        """Load a skill knowledge file from the skills/ directory."""
+        """Load a plain-name skill unless it is an unreviewed fact file."""
+        if not isinstance(skill_name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", skill_name):
+            logger.warning("Refusing a skill name that is not a plain file stem.")
+            return ""
+        if skill_name in UNREVIEWED_FACT_SKILLS:
+            logger.info("Withholding unreviewed fact skill %s.md.", skill_name)
+            return ""
         try:
             return _read_knowledge("skills", skill_name)
         except FileNotFoundError:
@@ -756,17 +958,14 @@ class Brain:
         Returns concatenated skill content that should be injected
         into the agent's prompts as foundational knowledge.
         """
-        # product_knowledge and competitive_intel are auto-generated by the trainer
-        # and loaded by every agent that needs product context
         skill_map = {
-            "scout": ["prospecting_tactics", "lead_qualification", "account_navigation", "signal_playbook", "product_knowledge"],
+            "scout": ["prospecting_tactics", "lead_qualification", "account_navigation", "signal_playbook"],
             # The writer gets a short prompt (prompts/writer.md) and only the part of
             # signal_playbook that fits each prospect (Writer._signal_guide): long
             # playbooks bury the few rules that matter for a 40-word email.
-            "writer": ["product_knowledge", "competitive_intel"],
-            "handler": ["objection_handling", "sales_methodology", "offer_strategy", "product_knowledge", "competitive_intel"],
-            "sender": ["email_frameworks", "product_knowledge"],
-            "linkedin": ["linkedin_outreach", "prospecting_tactics", "product_knowledge"],
+            "writer": [],
+            "sender": ["email_frameworks"],
+            "linkedin": ["linkedin_outreach", "prospecting_tactics"],
         }
 
         skill_names = skill_map.get(agent_name, [])

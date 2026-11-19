@@ -56,14 +56,14 @@ async def test_crlf_in_address_never_reaches_the_server(command):
             # Bounded: a vulnerable version sends two commands, the replies
             # fall out of step, and the call would otherwise just wait.
             await asyncio.wait_for(getattr(smtp, command)(INJECTED), 5)
-        except Exception as e:
+        except (ValueError, TypeError, OSError) as e:
             outcome = e
     finally:
         smtp.close()
         server.close()
         try:
             await asyncio.wait_for(server.wait_closed(), 2)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     assert not any("victim@example.org" in line for line in received), received

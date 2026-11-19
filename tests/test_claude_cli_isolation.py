@@ -37,6 +37,7 @@ import pytest
 
 from sellbird import claude_runtime
 from sellbird.brain import Brain
+from sellbird.config import BrainConfig
 from sellbird.state import StateManager
 
 pytestmark = [
@@ -55,6 +56,25 @@ CODEWORDS = {
     "project CLAUDE.local.md": "LOCALMD-4410",
     "CLAUDE.md above the temp dir": "TMPMD-3307",
 }
+
+
+class _LocalOnlyBudget:
+    async def get_budget_config(self):
+        return type("Budget", (), {"max_output_tokens": 4096})()
+
+    async def get_pricing(self, *_args, **_kwargs):
+        return object()
+
+    def estimate_cost(self, *_args):
+        return 0.01, "synthetic"
+
+    async def reserve(self, **_kwargs):
+        return "local-test-reservation"
+
+    async def reconcile(self, *_args):
+        return None
+
+
 # What the previous Sellbird argv ran with (no isolation beyond tools/MCP).
 LEGACY_ARGV = ["-p", "--output-format", "json", "--tools", "", "--strict-mcp-config"]
 
@@ -154,7 +174,8 @@ def _transcripts(world):
 
 def test_control_the_previous_argv_leaks_so_the_harness_can_see_it(world):
     out = subprocess.run([world["exe"], *LEGACY_ARGV, "Say hi"], cwd=world["project"],
-                         capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+                         capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+                         check=False)
     assert out.returncode == 0, out.stderr[-2000:]
     assert json.loads(out.stdout)["result"] == "FAKE-REPLY"
     leaked = _leaks(world)
@@ -170,7 +191,8 @@ def test_control_the_previous_argv_leaks_so_the_harness_can_see_it(world):
     # A fresh empty directory alone isn't enough: its ancestors still load.
     inside_tmp = Path(tempfile.mkdtemp(prefix="control-"))
     out = subprocess.run([world["exe"], *LEGACY_ARGV, "Say hi"], cwd=inside_tmp,
-                         capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL)
+                         capture_output=True, text=True, timeout=180, stdin=subprocess.DEVNULL,
+                         check=False)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "CLAUDE.md above the temp dir" in _leaks(world)
 
@@ -180,7 +202,11 @@ def test_brain_calls_reach_the_api_with_none_of_the_operators_setup(world):
         with tempfile.TemporaryDirectory(dir=world["dir"]) as db_dir:
             state = StateManager(os.path.join(db_dir, "t.db"))
             await state.init_db()
-            brain = Brain(state)
+            brain = Brain(
+                state,
+                BrainConfig(model_id="claude-sonnet-5-5", pricing_verified=True),
+                budget_manager=_LocalOnlyBudget(),
+            )
             assert await brain.preflight() == ""
             return await brain.think("Say hi", timeout=180, max_retries=0)
 

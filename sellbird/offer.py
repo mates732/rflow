@@ -13,7 +13,6 @@ Sellbird helps design it instead of picking it alone:
 """
 
 import copy
-import json
 import logging
 from pathlib import Path
 
@@ -238,7 +237,7 @@ def save_company(config_file: Path, section: str, fields: dict) -> dict:
     else:
         target = data.setdefault(section, {})
     if not isinstance(target, dict):
-        raise ValueError(f"{section} in {config_file.name} isn't a section Sellbird can edit")
+        raise TypeError(f"{section} in {config_file.name} isn't a section Sellbird can edit")
     target.update(cleaned)
     config_file.with_name(config_file.name + ".bak").write_text(raw, encoding="utf-8")
     config_file.write_text(yaml.safe_dump(data, default_flow_style=False, sort_keys=False,

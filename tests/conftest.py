@@ -9,17 +9,67 @@ lives in tests/ only; the shipped package has no way to skip the check.
 """
 
 import os
+from pathlib import Path
 
 # An exported SELLBIRD_HOME (manual checks) must not move the home that
 # sellbird.paths resolves at import, so drop it before any sellbird import.
 # Tests that need it pass env= to resolve_home or use monkeypatch.
 os.environ.pop("SELLBIRD_HOME", None)
 
-import pytest  # noqa: E402
+import pytest
+import pytest_asyncio
 
-from sellbird import claude_runtime  # noqa: E402
+from sellbird import claude_runtime
 
 FAKE_HELP = "\n".join(f"  {flag} <value>   test" for flag in claude_runtime.REQUIRED_FLAGS)
+
+
+async def approve_fictional_source_knowledge(state, root, monkeypatch):
+    """Stage and individually approve fictional product knowledge for writer tests."""
+    from sellbird import workspace_home
+    from sellbird.knowledge_ingest import (
+        preview_knowledge_sources,
+        stage_knowledge_candidates,
+    )
+    from sellbird.workspace_home import Home
+
+    source = root / "docs" / "SOURCE_OF_TRUTH.md"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(
+        "---\napproval_status: pending_human_review\nverification_status: unverified\n---\n"
+        "# Knowledge review\n\n"
+        "## Product information\n\n"
+        "### Fictional service — produkt nabízený zákazníkům\n\n"
+        "The fictional service offers individually designed virtual assistants.\n",
+        encoding="utf-8",
+    )
+    home = Home.for_root(root)
+    monkeypatch.setattr(workspace_home, "default_home", lambda: home)
+    candidates = [
+        item for item in preview_knowledge_sources(root)["candidates"]
+        if item["source_path"] == "docs/SOURCE_OF_TRUTH.md"
+        and "individually designed virtual assistants" in item["content"]
+    ]
+    assert len(candidates) == 1
+    await stage_knowledge_candidates(
+        state, [item["candidate_id"] for item in candidates], root,
+    )
+    [entry] = [
+        item for item in await state.list_knowledge_entries()
+        if item["source_path"] == "docs/SOURCE_OF_TRUTH.md"
+        and "individually designed virtual assistants" in item["content"]
+    ]
+    assert entry["approved"] == 0
+    assert await state.review_knowledge_entry(
+        entry["id"], "approved", verification_status="operator_verified",
+    )
+
+
+@pytest_asyncio.fixture
+async def approved_product_knowledge(state, tmp_path, monkeypatch):
+    await approve_fictional_source_knowledge(
+        state, tmp_path / "approved-source-home", monkeypatch,
+    )
 
 
 def pytest_configure(config):
@@ -38,6 +88,86 @@ def _private_dashboard_token(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_operator_config(monkeypatch, request, tmp_path):
+    """Never let an ignored local operator config change test behavior."""
+    import dotenv
+
+    original_load_dotenv = dotenv.load_dotenv
+
+    def isolated_load_dotenv(dotenv_path=None, *args, **kwargs):
+        path = (
+            Path.cwd() / ".env"
+            if dotenv_path is None
+            else Path(dotenv_path)
+        ).resolve()
+        if not path.is_relative_to(tmp_path.resolve()):
+            return False
+        return original_load_dotenv(path, *args, **kwargs)
+
+    monkeypatch.setattr(dotenv, "load_dotenv", isolated_load_dotenv)
+    monkeypatch.setattr("dotenv.main.load_dotenv", isolated_load_dotenv)
+    from sellbird import dashboard
+    monkeypatch.setattr(dashboard, "load_dotenv", isolated_load_dotenv)
+    import sellbird.config as config_module
+    monkeypatch.setattr(config_module, "load_dotenv", isolated_load_dotenv)
+    import sys
+    trainer_module = sys.modules.get("sellbird.trainer")
+    if trainer_module is not None:
+        monkeypatch.setattr(trainer_module, "load_dotenv", isolated_load_dotenv)
+
+    if request.module.__name__.endswith("test_home"):
+        yield
+        return
+
+    fixture_config = os.path.join(os.path.dirname(__file__), "fixtures", "sellbird.yaml")
+    find_config_file = config_module._find_config_file
+
+    def isolated_config_path():
+        from sellbird.workspace_home import current_home
+
+        if current_home().config_file is not None:
+            return find_config_file()
+        return fixture_config
+
+    monkeypatch.setattr(config_module, "_find_config_file", isolated_config_path)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_databases(monkeypatch, tmp_path, request):
+    """Keep global state lookups inside each test's disposable directory."""
+    sensitive_env = {
+        "SELLBIRD_DATABASE_URL", "SELLBIRD_AUTHORIZER_DATABASE_URL",
+        "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "SELLBIRD_ENV",
+        "INSTANTLY_API_KEY", "DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD",
+        "LINKEDIN_EMAIL", "LINKEDIN_PASSWORD", "HUNTER_API_KEY",
+        "SERPER_API_KEY", "SCAVIO_API_KEY", "TINYFISH_API_KEY",
+        "REOON_API_KEY", "ZEROBOUNCE_API_KEY", "GMAIL_CLIENT_ID",
+        "GMAIL_CLIENT_SECRET", "SMTP_HOST", "SMTP_PORT", "SMTP_USERNAME",
+        "SMTP_PASSWORD", "IMAP_HOST", "IMAP_PORT", "IMAP_USERNAME",
+        "IMAP_PASSWORD", "M365_CLIENT_ID", "M365_TENANT_ID",
+        "PRECLEARED_API_KEY", "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN", "CODEX_HOME", "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY", "RUN_ISOLATED_POSTGRES",
+        "SELLBIRD_CLAUDE_CLI_TESTS", "SELLBIRD_CODEX_CLI_TESTS",
+        "SELLBIRD_PACKAGE_TESTS",
+    }
+    for key in sensitive_env:
+        monkeypatch.delenv(key, raising=False)
+    if request.module.__name__.endswith("test_workspace_home"):
+        yield
+        return
+    import sellbird.state as state_module
+    from sellbird import dashboard
+
+    database = tmp_path / "data" / "sellbird.db"
+    monkeypatch.setattr(dashboard, "ENV_FILE", tmp_path / "isolated.env")
+    monkeypatch.setattr(state_module, "DB_PATH", database)
+    monkeypatch.setattr(dashboard, "DB_PATH", database)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _stand_in_claude_cli(request, monkeypatch):
     claude_runtime.clear_cache()
     if request.node.get_closest_marker("real_claude_cli"):
@@ -50,7 +180,7 @@ def _stand_in_claude_cli(request, monkeypatch):
     claude_runtime.clear_cache()
 
 
-import sellbird.humanize  # noqa: E402
+import sellbird.humanize
 
 
 @pytest.fixture(autouse=True)

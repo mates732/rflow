@@ -234,6 +234,7 @@ async def test_an_unsubscribe_seen_only_in_history_stops_the_follow_up(monkeypat
     """The heartbeat, end to end: cycle 1 reads the week and confirms; cycle 2
     reads just the history, which carries an unsubscribe, and nothing sends."""
     import httpx
+
     from tests.test_codex_e2e import Harness, _approved_item
     from tests.test_gmail_send_outcomes import transport_provider
     harness = Harness(monkeypatch, tmp_path, provider="claude", model="")
@@ -327,7 +328,7 @@ async def test_the_handler_doesnt_confirm_when_a_reply_wasnt_handled(tmp_path, m
 
     async def boom(*a, **k):
         raise BrainUnavailable("model down") if failure == "brain" else ValueError("bad")
-    monkeypatch.setattr(handler, "_process_reply", boom)
+    monkeypatch.setattr(handler, "_process_inbox_safety", boom)
     assert await handler._run_native() is False
     assert confirmed == []
 

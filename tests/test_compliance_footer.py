@@ -5,18 +5,26 @@ Based on community PR #13 by Camilo Cruz.
 """
 
 from contextlib import closing
+from datetime import UTC
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
 from sellbird.agents.sender import Sender
 from sellbird.config import ComplianceConfig, EnvConfig, compliance_notice
 from sellbird.gate import pre_send_check
 from sellbird.integrations.mail_provider import InboundMessage, strip_quoted_reply
 from sellbird.models.campaign import Campaign, EmailStep
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, StubBrain, make_handler, make_sender, seed_prospect, state,
+from sellbird.operator_center import CATEGORIES, update_controls
+from tests.test_outbox_native import (
+    FakeProvider,
+    StubBrain,
+    make_handler,
+    make_sender,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
 ADDRESS = "Acme Co, 100 Main St, Austin, TX 78701"
@@ -24,22 +32,37 @@ LINE = ComplianceConfig().opt_out_line
 
 
 def _now_iso():
-    from datetime import datetime, timezone
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    from datetime import datetime
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 async def _approved(state, pid, kind="sequence", body="A short, plain note. Question?"):
-    return await state.add_outbox_item(
+    if kind == "sequence":
+        from sellbird.operator_center import set_automation
+
+        await set_automation(state, "follow_up_automation", True)
+    item_id = await state.add_outbox_item(
         prospect_id=pid, to_email="jane@acme.com", subject="hello there",
-        body=body, send_at=_now_iso(), status="approved",
+        body=body, send_at=_now_iso(), status="pending_review",
         campaign_id="c1" if kind == "sequence" else "", step=2, kind=kind,
     )
+    assert item_id
+    assert await state.approve_outbox(item_id) == 1
+    return item_id
 
 
 def _sender(state, provider, address=ADDRESS, line=LINE):
     sender = make_sender(state, provider)
     sender.config.compliance = ComplianceConfig(postal_address=address, opt_out_line=line)
     return sender
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def enable_analysis_for_handler_tests(state):
+    await update_controls(state, {
+        "auto_processing_enabled": True,
+        "allowed_categories": list(CATEGORIES),
+    })
 
 
 # ── The footer ──
@@ -194,7 +217,7 @@ async def _reply(state, body, intent="interested"):
     handler = make_handler(state, provider, intent=intent)
     handler.config.compliance = ComplianceConfig(postal_address=ADDRESS)
     handler.brain = RecordingBrain(intent)
-    await handler._run_native()
+    await handler._process_reply("jane@acme.com", body, "in1")
     return (await state.get_prospect(pid)).status, handler.brain.prompts
 
 
@@ -211,6 +234,10 @@ async def _reply(state, body, intent="interested"):
 async def test_our_own_quoted_footer_never_reads_as_an_opt_out(state, body):
     status, prompts = await _reply(state, body)
     assert status != "opted_out"
+    if "send me pricing" in body.lower():
+        # A direct quote request is now routed before any model call.
+        assert prompts == []
+        return
     # The model reads their words, not our quoted email.
     assert prompts and all(ADDRESS not in p for p in prompts)
 
@@ -239,7 +266,7 @@ async def test_a_legal_threat_under_the_quote_still_escalates(state):
 
 # ── Dashboard ──
 
-from tests.test_dashboard_manual_send import client, env  # noqa: E402,F401
+from tests.test_dashboard_manual_send import client, env  # noqa: F401
 
 
 def _config(address):
@@ -250,12 +277,12 @@ def _config(address):
 
 def test_the_outbox_shows_the_footer_and_asks_for_a_missing_address(client, monkeypatch):
     import sellbird.config
-    monkeypatch.setattr(sellbird.config, "load_config", lambda: _config(""))
+    monkeypatch.setattr(sellbird.config, "load_config", lambda *_args: _config(""))
     data = client.get("/api/outbox").json()
     assert data["footer"] == LINE
     assert "postal_address" in data["compliance_notice"]
 
-    monkeypatch.setattr(sellbird.config, "load_config", lambda: _config(ADDRESS))
+    monkeypatch.setattr(sellbird.config, "load_config", lambda *_args: _config(ADDRESS))
     data = client.get("/api/outbox").json()
     assert data["footer"] == ADDRESS + "\n" + LINE
     assert data["compliance_notice"] == ""
@@ -264,7 +291,7 @@ def test_the_outbox_shows_the_footer_and_asks_for_a_missing_address(client, monk
 def test_an_unreadable_config_still_shows_the_outbox(client, monkeypatch):
     import sellbird.config
 
-    def broken():
+    def broken(*_args):
         raise sellbird.config.ConfigError("bad yaml")
     monkeypatch.setattr(sellbird.config, "load_config", broken)
     data = client.get("/api/outbox").json()
@@ -280,7 +307,9 @@ async def _reply_after_sending(state, body, sent_bodies=(), intent="interested",
     for n, sent in enumerate(sent_bodies, start=1):
         oid = await state.add_outbox_item(
             prospect_id=pid, to_email="jane@acme.com", subject="hello there",
-            body=sent, send_at=_now_iso(), status="approved", campaign_id="c1", step=n)
+            body=sent, send_at=_now_iso(), status="pending_review", campaign_id="c1", step=n)
+        assert oid
+        assert await state.approve_outbox(oid) == 1
         await state.update_outbox_item(oid, status="sent", sent_at=_now_iso())
     provider = FakeProvider()
     provider.inbound = [InboundMessage(
@@ -288,7 +317,7 @@ async def _reply_after_sending(state, body, sent_bodies=(), intent="interested",
     handler = make_handler(state, provider, intent=intent)
     handler.config.compliance = ComplianceConfig(postal_address=ADDRESS, opt_out_line=line)
     handler.brain = RecordingBrain(intent)
-    await handler._run_native()
+    await handler._process_reply("jane@acme.com", body, "in1")
     return (await state.get_prospect(pid)).status, handler.brain.prompts
 
 
@@ -351,7 +380,7 @@ async def test_a_footer_cut_off_by_the_length_limit_is_not_an_opt_out(state):
 @pytest.mark.asyncio
 async def test_escalation_words_in_our_own_quoted_email_dont_escalate(state):
     sent = "We help attorney offices fill their calendar. Worth a chat?"
-    status, prompts = await _reply_after_sending(
+    _status, prompts = await _reply_after_sending(
         state, "Yes please.\n\nOn Tue Sellbird wrote:\n> " + sent, sent_bodies=[sent])
     assert prompts  # classified by the model, not escalated by keyword
 
@@ -403,6 +432,7 @@ def test_no_opt_out_line_is_warned_about_too():
 
 def test_an_edit_the_footer_would_push_over_the_limit_is_refused(client, monkeypatch, env):
     import sqlite3
+
     import sellbird.config
     monkeypatch.setattr(sellbird.config, "load_config", lambda: SimpleNamespace(
         channels=SimpleNamespace(email=SimpleNamespace(enabled=True)),
@@ -481,9 +511,10 @@ async def test_campaign_text_counts_as_ours_without_an_outbox_row(state):
     handler = make_handler(state, provider, intent="interested")
     handler.config.compliance = ComplianceConfig(opt_out_line="Reply no thanks to stop.")
     handler.brain = RecordingBrain("interested")
-    await handler._run_native()
+    await handler._process_reply("jane@acme.com", provider.inbound[0].body, "in1")
     assert (await state.get_prospect(pid)).status != "opted_out"
-    assert handler.brain.prompts  # not escalated over our own "attorney"
+    assert handler.brain.prompts == []
+    assert len(await state.get_conversations_by_status("needs_human")) == 1
 
 
 @pytest.mark.asyncio
@@ -569,7 +600,7 @@ async def test_template_lines_with_merge_tags_are_recognised_when_quoted(state):
         body="Yes please.\n\nOn Tue Sellbird wrote:\n> We help Acme attorney offices grow.")]
     handler = make_handler(state, provider, intent="interested")
     handler.brain = RecordingBrain("interested")
-    await handler._run_native()
+    await handler._process_reply("jane@acme.com", provider.inbound[0].body, "in1")
     assert handler.brain.prompts  # our pitch's "attorney" didn't escalate
 
 
@@ -646,7 +677,10 @@ async def test_quoting_our_hebrew_footer_is_not_an_opt_out(state):
 def test_every_reply_an_opt_out_line_can_ask_for_is_caught():
     from sellbird.agents.handler import _opt_out_reason
     from sellbird.config import (
-        FRENCH_OPT_OUT_WORDS, HEBREW_OPT_OUT_WORDS, OPT_OUT_WORDS, SPANISH_OPT_OUT_WORDS,
+        FRENCH_OPT_OUT_WORDS,
+        HEBREW_OPT_OUT_WORDS,
+        OPT_OUT_WORDS,
+        SPANISH_OPT_OUT_WORDS,
     )
     for word in (OPT_OUT_WORDS + HEBREW_OPT_OUT_WORDS + SPANISH_OPT_OUT_WORDS
                  + FRENCH_OPT_OUT_WORDS):
@@ -677,7 +711,8 @@ def test_opt_out_line_can_ask_in_hebrew():
 
 # ── Review follow-ups ──
 
-from sellbird.agents.handler import OurText, _opt_out_reason  # noqa: E402
+from sellbird.agents.handler import OurText, _opt_out_reason
+
 
 @pytest.mark.parametrize("reply", [
     "למה לא, תודה",                # why not, thanks: they're interested
@@ -691,7 +726,10 @@ def test_hebrew_no_that_isnt_no_thanks_keeps_the_lead(reply):
     assert _opt_out_reason(reply, reply) is None
 
 
-@pytest.mark.parametrize("reply", ["לא תודה", "לא, תודה", "בינתיים לא, תודה", "‏לא תודה‏"])
+@pytest.mark.parametrize(
+    "reply",
+    ["לא תודה", "לא, תודה", "בינתיים לא, תודה", "\u200fלא תודה\u200f"],
+)
 def test_hebrew_no_thanks_still_opts_out(reply):
     assert _opt_out_reason(reply, reply)["rule"] == "no_thanks"
 
@@ -919,7 +957,7 @@ def test_french_lines_that_dont_say_it_stops_or_have_a_link_are_refused():
     "עורכת הדין שלי תהיה איתכם בקשר.",
     'העברתי לעו"ד.',
     "עוֹרֵךְ דִּין יטפל בזה",                    # with vowel points
-    "‏עוד מייל אחד ואני אתבע אתכם.‏",  # direction marks around it
+    "\u200fעוד מייל אחד ואני אתבע אתכם.\u200f",  # direction marks around it
     "אגיש נגדכם תביעה בתביעות קטנות.",
     "תקבלו ממני תביעה משפטית.",
     "ננקוט נגדכם בהליכים משפטיים.",

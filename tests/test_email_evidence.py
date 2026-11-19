@@ -5,7 +5,6 @@ import pytest
 
 import sellbird.integrations.email_finder as ef
 
-
 # ── email patterns from published addresses ──
 
 @pytest.mark.parametrize("local, pattern", [
@@ -36,7 +35,7 @@ def test_an_address_tied_to_a_named_person_beats_guessing():
 
 
 def test_untied_dotless_addresses_teach_nothing():
-    known, pattern, conf = ef.site_email_evidence(
+    known, pattern, _conf = ef.site_email_evidence(
         ["cora@lanternagency.test", "wren@lanternagency.test", "kmorrow@lanternagency.test"],
         [("Nate", "Calloway")], "lanternagency.test")
     assert (known, pattern) == ([], "")
@@ -139,7 +138,6 @@ async def test_hunter_is_not_asked_twice_about_a_domain_it_had_no_pattern_for(mo
 
     async def hunter(domain, key):
         calls.append(domain)
-        return None
 
     monkeypatch.setattr(ef, "_hunter_domain_pattern", hunter)
     monkeypatch.setattr(ef, "_hunter_api_key", lambda: "k")
@@ -156,7 +154,6 @@ async def test_a_low_confidence_site_guess_still_gets_one_hunter_lookup(monkeypa
 
     async def hunter(domain, key):
         calls.append(domain)
-        return None
 
     monkeypatch.setattr(ef, "_hunter_domain_pattern", hunter)
     monkeypatch.setattr(ef, "_hunter_api_key", lambda: "k")

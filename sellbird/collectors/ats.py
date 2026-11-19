@@ -18,7 +18,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import quote, unquote
 
 import httpx
@@ -39,26 +39,23 @@ _TOKEN = r"([A-Za-z0-9][A-Za-z0-9_.%-]*)"
 _BOARD_RES = (
     ("greenhouse", re.compile(
         rf"(?:job-)?boards\.greenhouse\.io{_S}embed{_S}job_(?:board|app)(?:{_S}js)?\?"
-        r"(?:[^\"'\s<>]*?&(?:amp;)?)?for=([A-Za-z0-9_-]+)", re.I)),
-    ("greenhouse", re.compile(rf"boards-api\.greenhouse\.io{_S}v1{_S}boards{_S}([A-Za-z0-9_-]+)", re.I)),
-    ("greenhouse", re.compile(rf"(?<![\w.@-])(?:job-)?boards\.greenhouse\.io{_S}([A-Za-z0-9_-]+)", re.I)),
-    ("lever", re.compile(rf"(?<![\w.@-])jobs\.lever\.co{_S}{_TOKEN}", re.I)),
-    ("lever", re.compile(rf"(?<![\w.@-])api\.lever\.co{_S}v0{_S}postings{_S}{_TOKEN}", re.I)),
-    ("lever_eu", re.compile(rf"(?<![\w.@-])jobs\.eu\.lever\.co{_S}{_TOKEN}", re.I)),
-    ("lever_eu", re.compile(rf"(?<![\w.@-])api\.eu\.lever\.co{_S}v0{_S}postings{_S}{_TOKEN}", re.I)),
-    ("ashby", re.compile(rf"(?<![\w.@-])jobs\.ashbyhq\.com{_S}{_TOKEN}", re.I)),
-    ("ashby", re.compile(rf"api\.ashbyhq\.com{_S}posting-api{_S}job-board{_S}{_TOKEN}", re.I)),
-    ("workable", re.compile(rf"apply\.workable\.com{_S}api{_S}v1{_S}widget{_S}accounts{_S}([A-Za-z0-9_-]+)", re.I)),
-    ("workable", re.compile(rf"(?<![\w.@-])apply\.workable\.com{_S}([A-Za-z0-9_-]+)", re.I)),
-    ("workable", re.compile(r"(?<![\w.@-])([a-z0-9][a-z0-9-]*)\.workable\.com(?![\w-])", re.I)),
+        r"(?:[^\"'\s<>]*?&(?:amp;)?)?for=([A-Za-z0-9_-]+)", re.IGNORECASE)),
+    ("greenhouse", re.compile(rf"boards-api\.greenhouse\.io{_S}v1{_S}boards{_S}([A-Za-z0-9_-]+)", re.IGNORECASE)),
+    ("greenhouse", re.compile(rf"(?<![\w.@-])(?:job-)?boards\.greenhouse\.io{_S}([A-Za-z0-9_-]+)", re.IGNORECASE)),
+    ("lever", re.compile(rf"(?<![\w.@-])jobs\.lever\.co{_S}{_TOKEN}", re.IGNORECASE)),
+    ("lever", re.compile(rf"(?<![\w.@-])api\.lever\.co{_S}v0{_S}postings{_S}{_TOKEN}", re.IGNORECASE)),
+    ("lever_eu", re.compile(rf"(?<![\w.@-])jobs\.eu\.lever\.co{_S}{_TOKEN}", re.IGNORECASE)),
+    ("lever_eu", re.compile(rf"(?<![\w.@-])api\.eu\.lever\.co{_S}v0{_S}postings{_S}{_TOKEN}", re.IGNORECASE)),
+    ("ashby", re.compile(rf"(?<![\w.@-])jobs\.ashbyhq\.com{_S}{_TOKEN}", re.IGNORECASE)),
+    ("ashby", re.compile(rf"api\.ashbyhq\.com{_S}posting-api{_S}job-board{_S}{_TOKEN}", re.IGNORECASE)),
+    ("workable", re.compile(rf"apply\.workable\.com{_S}api{_S}v1{_S}widget{_S}accounts{_S}([A-Za-z0-9_-]+)", re.IGNORECASE)),
+    ("workable", re.compile(rf"(?<![\w.@-])apply\.workable\.com{_S}([A-Za-z0-9_-]+)", re.IGNORECASE)),
+    ("workable", re.compile(r"(?<![\w.@-])([a-z0-9][a-z0-9-]*)\.workable\.com(?![\w-])", re.IGNORECASE)),
 )
 # Path segments and subdomains that are the ATS's own pages, not a company.
-_NOT_TOKENS = frozenset("""
-embed api j v0 v1 jobs job job_board posting-api www apply app help resources
-careers static assets cdn widget accounts blog login signin
-""".split())
+_NOT_TOKENS = frozenset(["embed", "api", "j", "v0", "v1", "jobs", "job", "job_board", "posting-api", "www", "apply", "app", "help", "resources", "careers", "static", "assets", "cdn", "widget", "accounts", "blog", "login", "signin"])
 # Script and asset names on the ATS hosts ("boards.greenhouse.io/embed.js").
-_ASSET = re.compile(r"\.(js|mjs|css|json|png|jpe?g|svg|gif|ico|webp|woff2?|map)$", re.I)
+_ASSET = re.compile(r"\.(js|mjs|css|json|png|jpe?g|svg|gif|ico|webp|woff2?|map)$", re.IGNORECASE)
 # A page linking this many boards, none of them named like the site, is a
 # staffing agency's or a VC's portfolio page: none of them is the company's.
 MANY_BOARDS = 3
@@ -167,7 +164,7 @@ def _day(value) -> str:
     """YYYY-MM-DD from an ISO timestamp, a date, or epoch milliseconds."""
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         try:
-            return datetime.fromtimestamp(value / 1000, tz=timezone.utc).date().isoformat()
+            return datetime.fromtimestamp(value / 1000, tz=UTC).date().isoformat()
         except (OverflowError, OSError, ValueError):
             return ""
     text = _s(value)
@@ -290,7 +287,7 @@ async def read_board(client: httpx.AsyncClient, board: Board) -> list[Posting] |
 
 _FILLER_WORDS = frozenset({"of", "the", "and", "for", "a", "an", "&", "to"})
 # Spellings of the same role, folded to one before comparing words.
-_EQUIVALENT = tuple((re.compile(p, re.I), r) for p, r in (
+_EQUIVALENT = tuple((re.compile(p, re.IGNORECASE), r) for p, r in (
     (r"\bvice[\s-]+president\b", "vp"),
     (r"\bchief\s+executive\s+officer\b", "ceo"),
     (r"\bchief\s+marketing\s+officer\b", "cmo"),
@@ -308,7 +305,7 @@ _EQUIVALENT = tuple((re.compile(p, re.I), r) for p, r in (
 ))
 # "Executive Assistant to the CEO" is not a CEO role: only the words before
 # "to (the)" name the role being hired.
-_REPORTS_TO = re.compile(r"\s+to\s+(?:the\s+|our\s+)?\S.*$", re.I)
+_REPORTS_TO = re.compile(r"\s+to\s+(?:the\s+|our\s+)?\S.*$", re.IGNORECASE)
 
 
 def _words(text: str) -> set[str]:

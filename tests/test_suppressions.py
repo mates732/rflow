@@ -1,17 +1,22 @@
 """Suppressions: addresses and domains never emailed, whoever asks."""
 
-import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
+
 from sellbird.integrations.mail_provider import InboundMessage
-from sellbird.state import StateManager
-from tests.test_outbox_native import (  # noqa: F401  (state is a fixture)
-    FakeProvider, make_handler, make_sender, seed_campaign, seed_prospect, state,
+from tests.test_outbox_native import (
+    FakeProvider,
+    make_handler,
+    make_sender,
+    seed_campaign,
+    seed_prospect,
+    state,  # noqa: F401
 )
 
+
 def _now_iso():
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return datetime.now(UTC).replace(tzinfo=None).isoformat()
 
 
 @pytest.mark.asyncio
@@ -119,9 +124,12 @@ def test_cli_lists_adds_and_removes(tmp_path, monkeypatch, capsys):
     listed = capsys.readouterr().out
     sid = listed.split()[0]
     assert "example.org" in listed
-    assert cli.cmd_suppressions(SimpleNamespace(suppression_action="remove", value=sid)) is None
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_suppressions(SimpleNamespace(suppression_action="remove", value=sid))
+    assert exc.value.code == 1
+    assert "permanent" in capsys.readouterr().out
     assert cli.cmd_suppressions(SimpleNamespace(suppression_action="list", value="")) is None
-    assert "Nobody is suppressed" in capsys.readouterr().out
+    assert "example.org" in capsys.readouterr().out
 
 
 def test_cli_exits_nonzero_on_a_bad_value(tmp_path, monkeypatch):
@@ -135,12 +143,14 @@ def test_cli_exits_nonzero_on_a_bad_value(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_undoing_an_opt_out_lifts_only_its_suppression(state):
+async def test_undoing_an_opt_out_cannot_lift_its_suppression(state):
     pid = await seed_prospect(state, status="opted_out")
     await state.add_suppression("address", "jane@acme.com", "opted_out", "reply")
     await state.add_suppression("domain", "blocked.example.org", "manual")
-    assert await state.undo_opt_out(pid)
-    assert await state.is_suppressed("jane@acme.com") is None
+    with pytest.raises(PermissionError, match="active opt-out suppression is permanent"):
+        await state.undo_opt_out(pid)
+    assert (await state.get_prospect(pid)).status == "opted_out"
+    assert await state.is_suppressed("jane@acme.com") == "opted_out"
     assert await state.is_suppressed("x@blocked.example.org") == "manual"
 
 

@@ -58,7 +58,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger("sellbird.codex")
@@ -423,7 +423,7 @@ def check_cli_version(codex_path: str | None = None, timeout: float = 30.0) -> s
         out = subprocess.run(
             [path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, cwd=root, env=build_child_env(root, home),
-            timeout=timeout,
+            timeout=timeout, check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError) as e:
         raise _setup_error(f"Could not run the Codex CLI ({type(e).__name__}).")
@@ -780,7 +780,7 @@ def pick_default_model(catalog: dict) -> str:
 def _iso_from_unix(value) -> str:
     if not isinstance(value, (int, float)) or value <= 0:
         return ""
-    return datetime.fromtimestamp(value, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(value, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def parse_rate_limits(snapshot) -> dict | None:
@@ -929,7 +929,7 @@ def _remaining(deadline: float) -> float:
 async def _wait_exit(proc):
     try:
         await asyncio.wait_for(proc.wait(), KILL_WAIT_SECONDS)
-    except (asyncio.TimeoutError, ProcessLookupError):
+    except (TimeoutError, ProcessLookupError):
         pass
 
 
@@ -1028,7 +1028,7 @@ class _AppServer:
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), _remaining(deadline))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise _timeout_error() from None
         finally:
             if proc.returncode is None:
@@ -1131,7 +1131,7 @@ class _AppServer:
     async def read_message(self, deadline: float) -> dict:
         try:
             line = await asyncio.wait_for(self.proc.stdout.readline(), _remaining(deadline))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise _timeout_error() from None
         except (ValueError, asyncio.LimitOverrunError):
             raise CodexError("Codex app-server sent an oversized message.") from None

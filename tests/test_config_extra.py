@@ -6,13 +6,12 @@ from pydantic import ValidationError
 
 from sellbird.config import (
     ConfigError,
-    SellbirdConfig,
     EnvConfig,
     QuietHoursConfig,
+    SellbirdConfig,
     load_config,
     load_env,
 )
-
 
 MINIMAL = {
     "persona": {

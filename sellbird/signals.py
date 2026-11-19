@@ -18,6 +18,18 @@ and provenance travel with the fact.
 # value_type: num | text | bool
 # cost_note: what collecting it actually costs, in plain language
 SIGNAL_CATALOG: list[dict] = [
+    {
+        "code": "BUSINESS_CONTACT",
+        "label": "Published business contacts",
+        "description": "Phone, public email, contact page/form, address and opening hours "
+                       "published by the business. Each finding carries its source URL and timestamp; "
+                       "a published email is not a verification verdict.",
+        "category": "profile",
+        "value_type": "text",
+        "collector": "profile",
+        "cost_note": "free: reads the business's public pages",
+        "confidence_floor": 0.0,
+    },
     # ── Discovery: who exists, and how visible are they ──
     {
         "code": "SERP_RANK",
@@ -399,7 +411,7 @@ def _seeded(row: dict | None, sig: dict) -> bool:
     return float(row.get("confidence_floor") or 0.0) == float(sig.get("confidence_floor", 0.0))
 
 
-async def seed_signal_catalog(state) -> int:
+async def seed_signal_catalog(state, codes: set[str] | None = None) -> int:
     """Register the catalog as PROPOSED signals awaiting user confirmation.
 
     Idempotent, and never overrides a decision the user already made: an
@@ -407,8 +419,11 @@ async def seed_signal_catalog(state) -> int:
     missing, or whose catalog text changed, is written: the dashboard calls this
     on every load, and one read is far cheaper than a write per signal.
     """
+    catalog = [sig for sig in SIGNAL_CATALOG if codes is None or sig["code"] in codes]
+    if codes is not None and codes != {sig["code"] for sig in catalog}:
+        raise ValueError("Unknown signal code; catalog was not changed")
     have = {row["code"]: row for row in await state.get_signal_codes()}
-    for sig in SIGNAL_CATALOG:
+    for sig in catalog:
         if _seeded(have.get(sig["code"]), sig):
             continue
         await state.upsert_signal_code(
@@ -421,4 +436,4 @@ async def seed_signal_catalog(state) -> int:
             cost_note=sig["cost_note"],
             confidence_floor=sig.get("confidence_floor", 0.0),
         )
-    return len(SIGNAL_CATALOG)
+    return len(catalog)

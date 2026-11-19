@@ -7,10 +7,16 @@ import pytest
 import yaml
 
 from sellbird import config as config_mod
-from sellbird.config import ConfigFileNotFoundError, current_config, load_config, use_config
+from sellbird.config import (
+    ConfigFileNotFoundError,
+    current_config,
+    load_config,
+    load_env,
+    use_config,
+)
 from sellbird.workspace_home import Home, use_home
 
-TEMPLATE = Path(__file__).resolve().parent.parent / "sellbird.yaml"
+TEMPLATE = Path(__file__).resolve().parent / "fixtures" / "sellbird.yaml"
 
 
 def _write(folder: Path, company: str) -> Path:
@@ -62,3 +68,32 @@ async def test_each_task_and_thread_keeps_its_own(tmp_path):
 
     assert await asyncio.gather(run(a), run(b)) == [("A Co", "A Co"), ("B Co", "B Co")]
     assert config_mod.current_config() is None
+
+
+def test_load_env_uses_home_file_and_preserves_shell_precedence(tmp_path, monkeypatch):
+    home = Home.for_root(tmp_path / "selected-home")
+    home.root.mkdir()
+    home.env_file.write_text(
+        "SMTP_HOST=file.example.test\n"
+        "SMTP_USERNAME=operator@example.test\n"
+        "SMTP_PASSWORD=fake-password\n",
+        encoding="utf-8",
+    )
+    cwd = tmp_path / "other-working-directory"
+    cwd.mkdir()
+    (cwd / ".env").write_text(
+        "IMAP_HOST=wrong-directory.example.test\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("SMTP_HOST", "shell.example.test")
+    for key in ("SMTP_USERNAME", "SMTP_PASSWORD", "IMAP_HOST"):
+        monkeypatch.delenv(key, raising=False)
+
+    with use_home(home):
+        env = load_env()
+
+    assert env.smtp_host == "shell.example.test"
+    assert env.smtp_username == "operator@example.test"
+    assert env.smtp_password == "fake-password"
+    assert env.imap_host == ""

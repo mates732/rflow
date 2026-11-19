@@ -9,7 +9,7 @@ sends are counted per person; an empty or missing database never errors.
 import asyncio
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,12 +27,12 @@ def env(tmp_path, monkeypatch):
     db = tmp_path / "data" / "sellbird.db"
     monkeypatch.setattr(dash, "ENV_FILE", tmp_path / ".env")
     monkeypatch.setattr(dash, "DB_PATH", db)
-    monkeypatch.setattr(dash, "PID_FILE", tmp_path / "data" / "sellbird.pid")
-    monkeypatch.setattr(dash, "LOG_FILE", tmp_path / "data" / "sellbird.log")
     dash.token_store.configure(tmp_path / "data" / "dashboard-token")
     # No mailbox connected: the user sends by hand. Tests that need Sellbird
     # to be able to send set this back.
-    monkeypatch.setattr(dash, "_sellbird_can_send", lambda: False)
+    async def can_send():
+        return False
+    monkeypatch.setattr(dash, "_sellbird_can_send", can_send)
     async def _init():
         state = StateManager(db_path=str(db))
         await state.init_db()
@@ -54,7 +54,7 @@ def _sql(env, query, params=()):
 
 
 def _ts(minutes_ago=0):
-    now = datetime.now(timezone.utc).replace(tzinfo=None)  # the DB stores naive UTC
+    now = datetime.now(UTC).replace(tzinfo=None)  # the DB stores naive UTC
     return (now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -85,7 +85,9 @@ def test_live_status_on_an_empty_database(client):
     data = client.get("/api/live-status").json()
     assert data["running"] == [] and data["stopped"] == []
     assert _step(data, "Read their websites")["state"] == "waiting"
-    assert data["next"] == "Search for businesses to get started."
+    # The Next step comes from the authoritative planner: discovery is the
+    # fallback stage when nothing else needs doing.
+    assert data["next"] == "Find businesses to grow your list (1 search available)."
     assert data["next_tab"] == "discover"
 
 
@@ -156,7 +158,9 @@ def _outbox(env, oid, pid, status):
 
 
 def test_drafts_waiting_in_the_outbox_point_there_not_at_gmail(client, env, monkeypatch):
-    monkeypatch.setattr(dash, "_sellbird_can_send", lambda: True)
+    async def can_send():
+        return True
+    monkeypatch.setattr(dash, "_sellbird_can_send", can_send)
     # Sellbird is sending these itself: telling the user to send them from
     # Campaigns by hand would email the same person twice.
     _prospect(env, "p1", "a@acme.test", status="queued")

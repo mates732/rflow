@@ -263,6 +263,14 @@ async def test_rank_providers_are_geocoded_before_the_run(state, monkeypatch):
     for key in ("dataforseo_serp", "dataforseo_maps"):
         q = [D.DiscoveryQuery(term="roofer", location="Denver, CO")]
         await D.run_discovery(state, load_config(), key, q, dry_run=True)
+        assert q[0].coordinate == ""
+        from sellbird.config import EnvConfig
+        monkeypatch.setattr("sellbird.config.load_env", lambda: EnvConfig(
+            dataforseo_login="fixture", dataforseo_password="fixture"))
+        async def fetch(*args):
+            return []
+        monkeypatch.setattr(D.PROVIDERS[key], "fetch", fetch)
+        await D.run_discovery(state, load_config(), key, q)
         assert q[0].coordinate == "39.7392,-104.9903,40"
     assert calls == ["Denver, CO", "Denver, CO"]
 
@@ -423,10 +431,10 @@ async def test_cohort_range_combines_with_require_and_exclude(state):
     ])
     await state.add_observation("RUNNING_GOOGLE_ADS", company_id=ids["Mid"],
                                 collector="profile", value_num=1)
-    size, rows = await state.cohort_companies(
+    _size, rows = await state.cohort_companies(
         [], ["IN_LOCAL_PACK"], ranges=[{"code": "SERP_RANK", "min": 11, "max": 30}])
     assert [r["name"] for r in rows] == ["Mid"]
-    size, rows = await state.cohort_companies(
+    _size, rows = await state.cohort_companies(
         ["RUNNING_GOOGLE_ADS"], [], ranges=[{"code": "SERP_RANK", "max": 20}])
     assert [r["name"] for r in rows] == ["Mid"]
 

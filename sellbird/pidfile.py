@@ -1,14 +1,9 @@
-"""The heartbeat loop's PID file, and a liveness check that never kills.
+"""Legacy Harvey PID lookup and cross-platform process locks.
 
-``os.kill(pid, 0)`` is the POSIX idiom for "does this process exist?", but on
-Windows ``os.kill`` with any signal other than CTRL_C_EVENT/CTRL_BREAK_EVENT
-calls TerminateProcess — the "check" would kill the loop it was checking. So
-Windows asks the kernel instead (OpenProcess + GetExitCodeProcess).
-
-A PID file can outlive its loop (a crash, a reboot) and name whatever process
-later got that number, so the running loop also holds an OS lock on
-data/sellbird.lock. The OS drops the lock when the loop dies, however it dies:
-a live PID with nobody holding the lock is not Sellbird, and is never signalled.
+PID lookup is retained only to avoid moving Harvey-era data while its old
+process is still alive. The R Flow runtime does not write or monitor a
+Sellbird heartbeat PID. File locks are used by the desktop tray to prevent
+duplicate tray instances.
 """
 
 import logging
@@ -17,12 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from sellbird.paths import PROJECT_ROOT
-
 logger = logging.getLogger("sellbird.pidfile")
-
-PID_FILE = PROJECT_ROOT / "data" / "sellbird.pid"
-LOCK_FILE = PROJECT_ROOT / "data" / "sellbird.lock"
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
@@ -71,32 +61,12 @@ def pid_alive(pid: int) -> bool:
 
 
 def read_pid(path: Path | None = None) -> int | None:
-    path = path or PID_FILE
+    if path is None:
+        return None
     try:
         return int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
-
-
-def write_pid_file(path: Path | None = None) -> None:
-    """Record this process as the running loop (best effort)."""
-    path = path or PID_FILE
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(os.getpid()), encoding="utf-8")
-    except OSError as e:
-        logger.warning("Could not write PID file: %s", e)
-
-
-def remove_pid_file(path: Path | None = None) -> None:
-    """Remove the PID file — only if it still names this process, so a loop
-    exiting late never erases a newer loop's record."""
-    path = path or PID_FILE
-    if read_pid(path) == os.getpid():
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as e:
-            logger.warning("Could not remove PID file: %s", e)
 
 
 def _try_lock(handle) -> bool:
@@ -127,18 +97,14 @@ def _unlock(handle) -> None:
         pass
 
 
-def hold_loop_lock(path: Path | None = None):
-    """Take the loop lock for this process's lifetime, or None if another
-    loop already holds it. Keep the returned handle open while running."""
-    path = path or LOCK_FILE
+def hold_process_lock(path: Path):
+    """Take a process lock for this process's lifetime, or None if held."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(path, "a+b")
     except OSError as e:
-        logger.warning("Could not open the loop lock: %s", e)
+        logger.warning("Could not open process lock: %s", e)
         return None
-    # The dashboard's status check holds the lock for an instant; a loop
-    # starting in that instant waits it out rather than refusing to run.
     for attempt in range(10):
         if _try_lock(handle):
             return handle
@@ -147,26 +113,8 @@ def hold_loop_lock(path: Path | None = None):
     return None
 
 
-def release_loop_lock(handle) -> None:
+def release_process_lock(handle) -> None:
     if handle is None:
         return
     _unlock(handle)
     handle.close()
-
-
-def loop_lock_held(path: Path | None = None) -> bool:
-    """True while some Sellbird loop holds the lock. Probing never keeps it."""
-    path = path or LOCK_FILE
-    if not path.exists():
-        return False
-    try:
-        handle = open(path, "a+b")
-    except OSError:
-        return False
-    try:
-        if _try_lock(handle):
-            _unlock(handle)
-            return False
-        return True
-    finally:
-        handle.close()

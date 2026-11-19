@@ -11,19 +11,22 @@ Two kinds of test, kept apart on purpose:
   process, and that Claude is unaffected. They run on every OS.
 """
 
-import asyncio
 import hashlib
-import json
 import os
 import sys
 import tempfile
-from pathlib import Path
 
 import pytest
 
 import sellbird.codex as hc
-from tests.test_codex import (  # noqa: F401  (pytest fixtures)
-    FAKE, PROMPT, _client, _write_login, fake, native_home, private_tempdir,
+from tests.test_codex import (
+    FAKE,
+    PROMPT,
+    _client,
+    _write_login,
+    fake,  # noqa: F401 — pytest discovers imported fixtures under their names
+    native_home,  # noqa: F401
+    private_tempdir,  # noqa: F401
 )
 
 POSIX = os.name == "posix"
@@ -175,7 +178,24 @@ def test_windows_setup_offers_claude_instead(monkeypatch, on_windows, capsys):
 async def test_claude_is_unaffected_on_windows(on_windows, monkeypatch, tmp_path):
     import sellbird.brain as brain_mod
     from sellbird.brain import Brain
+    from sellbird.config import BrainConfig
     from sellbird.state import StateManager
+
+    class Budget:
+        async def get_budget_config(self):
+            return type("Limits", (), {"max_output_tokens": 4096})()
+
+        async def get_pricing(self, *_args, **_kwargs):
+            return object()
+
+        def estimate_cost(self, *_args):
+            return 0.01, "test"
+
+        async def reserve(self, **_kwargs):
+            return "test-reservation"
+
+        async def reconcile(self, *_args):
+            return None
 
     class Proc:
         returncode = 0
@@ -190,6 +210,10 @@ async def test_claude_is_unaffected_on_windows(on_windows, monkeypatch, tmp_path
     monkeypatch.setattr(brain_mod.asyncio, "create_subprocess_exec", fake_claude)
     state = StateManager(str(tmp_path / "c.db"))
     await state.init_db()
-    brain = Brain(state)
+    brain = Brain(
+        state,
+        BrainConfig(model_id="test-model", pricing_verified=True),
+        budget_manager=Budget(),
+    )
     assert await brain.preflight() == ""
     assert await brain.think("hello") == "ok"

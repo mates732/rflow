@@ -245,7 +245,7 @@ def cmd_status(args):
             loaded = load_config()
             notice = sending_notice(loaded)
             address_notice = compliance_notice(loaded)
-        except Exception:
+        except (ValueError, TypeError, OSError):
             # Status must still print when sellbird.yaml is broken; that's
             # when people run it. The --check path reports config errors.
             notice = address_notice = ""
@@ -353,7 +353,7 @@ def cmd_usage(args):
             elif provider == "claude":
                 from sellbird.integrations.quota import QuotaClient
                 windows = await QuotaClient().get_utilization()
-        except Exception:
+        except (ValueError, TypeError, OSError):
             pass
 
         label = {"claude": "Claude", "codex": "Codex"}.get(provider, "Brain")
@@ -594,7 +594,7 @@ def cmd_profile(args):
         try:
             from sellbird.config import load_config
             config = load_config()
-        except Exception:
+        except (ValueError, TypeError, OSError):
             config = None   # still profiles; no role is singled out as hiring intent
         companies, observations, _ = await run_profile_stage(
             state, limit=args.limit, stale_days=args.stale_days, config=config)
@@ -1010,7 +1010,7 @@ def cmd_precleared_key(args):
         settings = load_config().compliance.precleared
         enabled = settings.enabled is True
         country = settings.sender_country if enabled else ""
-    except Exception:
+    except (ValueError, TypeError, OSError):
         pass  # only used for a hint and the key's country
 
     email = (args.email or "").strip()
@@ -1114,6 +1114,22 @@ def cmd_suppressions(args):
     code = asyncio.run(_run())
     if code:
         sys.exit(code)
+
+
+def cmd_pilot(args):
+    """Run preflight checks before onboarding the first customer.
+
+    Read-only: prints a report, never mutates configuration or database,
+    never prints secrets, never sends a Telegram message.
+    """
+    from sellbird.pilot import Preflight
+
+    pf = Preflight()
+    asyncio.run(pf.run())
+    print(pf.report())
+    if pf.blocked():
+        sys.exit(1)
+    return 0
 
 
 def main():
@@ -1317,6 +1333,9 @@ def main():
     from sellbird.inbox_cli import register as register_inboxes
     register_inboxes(subparsers)
 
+    from sellbird import email_test_cli
+    email_test_cli.register(subparsers)
+
     from sellbird import desktop_cli
     desktop_cli.register_desktop_commands(subparsers)
     desktop_cli.register(subparsers)
@@ -1325,6 +1344,12 @@ def main():
     sub.add_argument("suppression_action", nargs="?", default="list", choices=["list", "add", "remove"])
     sub.add_argument("value", nargs="?", default="", help="add: an address or domain; remove: its id")
     sub.set_defaults(func=cmd_suppressions)
+
+    # sellbird pilot preflight
+    sub = subparsers.add_parser("pilot", help="Pilot onboarding and preflight checks")
+    pilot_sub = sub.add_subparsers(dest="pilot_action")
+    pre = pilot_sub.add_parser("preflight", help="Read-only preflight checks before first customer")
+    pre.set_defaults(func=cmd_pilot)
 
     # Commands that installed extensions add (sellbird.extensions). A name the
     # built-in CLI already uses is refused, so an extension never hides one.
@@ -1347,8 +1372,8 @@ def main():
     from sellbird.paths import PROJECT_ROOT as home_root
     try:
         home.seed_home(home_root, home.bundled_defaults())
-    except Exception as e:
-        reason = (e.strerror if isinstance(e, OSError) else None) or type(e).__name__
+    except OSError as e:
+        reason = e.strerror or type(e).__name__
         print(f"  Could not prepare the home folder {home_root}: {reason}", file=sys.stderr)
 
     if args.command is None:
@@ -1366,7 +1391,7 @@ def main():
     except KeyboardInterrupt:
         print("\n  Interrupted. Goodbye.")
         sys.exit(130)
-    except Exception as e:
+    except (ValueError, TypeError, OSError, RuntimeError) as e:
         # ConfigError and friends carry actionable messages — show them
         # cleanly instead of a raw traceback.
         from sellbird.config import ConfigError
