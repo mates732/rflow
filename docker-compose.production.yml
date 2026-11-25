@@ -1,5 +1,5 @@
 services:
-  sellbird:
+  sellbird-dashboard:
     build:
       context: .
     image: sellbird:rflow-production
@@ -50,6 +50,49 @@ services:
       start_period: 60s
       retries: 3
 
+  sellbird-worker:
+    build:
+      context: .
+    image: sellbird:rflow-production
+    entrypoint: ["python", "/usr/local/bin/rflow-entrypoint.py"]
+    command: ["python", "-m", "sellbird.cli", "worker"]
+    # Share the Linux host network for outbound SMTP/IMAP and inbound webhooks.
+    network_mode: host
+    environment:
+      SELLBIRD_ENV: production
+      SELLBIRD_HOME: /app
+    user: "1000:1000"
+    volumes:
+      - dashboard-state:/app/data
+      - claude-auth:/home/sellbird/.claude
+      - type: bind
+        source: ${RFLOW_CONFIG_FILE:-/etc/rflow/sellbird.yaml}
+        target: /app/sellbird.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - sellbird-env
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    restart: unless-stopped
+    init: true
+    depends_on:
+      sellbird-dashboard:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
   caddy:
     image: caddy:2-alpine
     environment:
@@ -60,7 +103,7 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
-      sellbird:
+      sellbird-dashboard:
         condition: service_healthy
     read_only: true
     tmpfs:
@@ -94,4 +137,3 @@ volumes:
 secrets:
   sellbird-env:
     file: ${RFLOW_SECRETS_DIR:-/etc/rflow/secrets}/sellbird.env
-
