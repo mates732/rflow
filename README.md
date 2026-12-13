@@ -44,6 +44,28 @@ suppression, technical, and human-approval controls.
 > email. Treat the project as experimental: SQLite is the best-tested
 > storage path, while the PostgreSQL backend is less exercised.
 
+## Project status and known limitations
+
+rFlow is an **experimental open-source project**, published in the state
+it was in when development stopped. The community is welcome to take it
+further; nothing here is presented as finished or production-ready.
+
+- It implements an automated **DISCOVER → PROFILE → OUTREACH** pipeline:
+  company intelligence, contact verification, quality gates, suppression
+  handling, first-touch protection and sending limit safeguards.
+- Some parts still require further configuration or development before
+  they can be used end-to-end.
+- **PostgreSQL migrations have known limitations.** SQLite is the
+  best-tested storage path, and some PostgreSQL migration tests fail.
+- The production deployment this snapshot was taken from had email
+  outreach **paused after exceeding its 5% bounce-rate safety limit**.
+  That production system has been stopped and archived privately; the
+  issue was not fixed or hidden, and this public copy contains none of
+  its data.
+- The test suite is included as-is. Most tests pass; a number of
+  failures remain in the PostgreSQL migration area and a few outreach
+  integration areas.
+
 ## What it does
 
 R Flow preserves rFlow's existing prospecting and communication modules as
