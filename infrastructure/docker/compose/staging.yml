@@ -1,0 +1,20 @@
+# R FLOW - Staging overrides
+# Usage: docker compose -f base.yml -f staging.yml up -d
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rflow_staging}
+      POSTGRES_USER: ${POSTGRES_USER:-rflow}
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "1.0"
+
+  redis:
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"

@@ -1,0 +1,50 @@
+# Fictional, fail-closed starting point. Complete and owner-review before use.
+persona:
+  name: Example Operator
+  company: Example Company
+  role: owner
+  email: operator@example.invalid
+  linkedin: ""
+  tone: Replace with the approved writing tone.
+
+product:
+  name: ""
+  description: ""
+  pricing: ""
+  key_benefits: []
+  objection_responses: {}
+  reviewed: false
+  offer:
+    primary: ""
+    entry: ""
+    goal: get_reply
+
+icp:
+  industries: []
+  company_size: ""
+  titles: []
+  geography: []
+  hiring_signals: []
+
+channels:
+  email:
+    enabled: false
+    provider: smtp
+    max_daily_sends: 0
+    require_approval: true
+    send_to_risky: false
+    follow_ups: false
+  linkedin:
+    enabled: false
+
+daily_workflow:
+  enabled: false
+  mode: draft
+
+compliance:
+  postal_address: ""
+  opt_out_line: ""
+  czech_outreach:
+    enabled: false
+  precleared:
+    enabled: false

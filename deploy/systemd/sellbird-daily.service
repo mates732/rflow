@@ -1,0 +1,34 @@
+[Unit]
+Description=rFlow daily acquisition heartbeat
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=rflow
+Group=rflow
+WorkingDirectory=/opt/rflow
+Environment=RFLOW_HOME=/var/lib/rflow
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+StateDirectory=rflow
+UMask=0077
+ExecStart=/opt/rflow/.venv/bin/rflow run --daily-only
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=16min
+KillSignal=SIGTERM
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rflow
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

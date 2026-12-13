@@ -1,0 +1,58 @@
+# R FLOW Application (DEV/STAGING)
+# Usage: docker compose -f rflow.yml up -d
+
+services:
+  rflow:
+    build:
+      context: /opt/rflow
+      args:
+        RFLOW_UID: 1000
+        RFLOW_GID: 1000
+    image: rflow:dev
+    container_name: rflow-app
+    network_mode: host
+    command: ["python", "-m", "rflow.cli", "dashboard"]
+    environment:
+      RFLOW_HOME: /app
+      RFLOW_TRUSTED_HOSTS: rflow-server.example
+      CORS_ORIGINS: https://vercel-frontend-six-sepia.vercel.app
+    volumes:
+      - type: bind
+        source: /opt/rflow/data
+        target: /app/data
+        bind:
+          create_host_path: false
+      # The application reads this file from RFLOW_HOME; keep provisioned
+      # mail credentials available without exposing them in container env.
+      - type: bind
+        source: /opt/rflow/.env
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/rflow/.claude
+        target: /home/rflow/.claude
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/rflow/rflow.yaml
+        target: /app/rflow.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    init: true
+    mem_limit: 2g
+    cpus: 1.0
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5555/api/instance', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3

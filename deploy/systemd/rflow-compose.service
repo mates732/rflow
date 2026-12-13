@@ -1,0 +1,17 @@
+[Unit]
+Description=R FLOW dashboard containers
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/rflow
+ExecStart=/usr/bin/docker compose --project-name rflow-production --env-file /etc/rflow/deploy.env -f /opt/rflow/docker-compose.production.yml up -d
+ExecStop=/usr/bin/docker compose --project-name rflow-production --env-file /etc/rflow/deploy.env -f /opt/rflow/docker-compose.production.yml down
+TimeoutStartSec=0
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

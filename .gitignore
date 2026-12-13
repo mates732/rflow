@@ -1,0 +1,48 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+!**/.env.example
+*.local.yaml
+infrastructure/backups.env
+
+# Runtime data
+data/
+backups/
+restore-tests/
+logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.bak.*
+scratch*
+
+# Internal working notes
+ai-research/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Node / frontend
+node_modules/
+.next/
+.vercel/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+.claude/

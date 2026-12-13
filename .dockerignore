@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!requirements.txt
+!rflow
+!rflow/**
+!prompts
+!prompts/**
+!skills
+!skills/**
+!deploy
+!deploy/rflow
+!deploy/rflow/entrypoint.py

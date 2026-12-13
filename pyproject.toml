@@ -1,0 +1,110 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rflow"
+version = "0.4.0"
+description = "rFlow: the open-source outreach platform. Finds companies and the people who decide, writes personal cold email, sends it and handles replies."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+keywords = ["sales", "outreach", "ai-agent", "cold-email", "prospecting", "autonomous-agent", "claude"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business",
+]
+# Keep in sync with requirements.txt (used by Docker builds).
+dependencies = [
+    "pyyaml>=6.0.1,<7",
+    "python-dotenv>=1.0.1,<2",
+    "httpx>=0.27.0,<1",
+    "playwright>=1.40,<2",
+    "beautifulsoup4>=4.12.3,<5",
+    "phonenumbers>=8.13,<10",
+    "dnspython>=2.4.2,<3",
+    "aiosmtplib>=5.1.3,<6",
+    "aiosqlite>=0.19,<1",
+    "psycopg[binary,pool]>=3.2,<4",
+    "keyring>=25,<26",
+    # The menu-bar app (rflow tray): macOS and Windows only.
+    'pystray>=0.19.5,<0.20; sys_platform == "darwin" or sys_platform == "win32"',
+    'Pillow>=10,<12; sys_platform == "darwin" or sys_platform == "win32"',
+    "pydantic>=2.5,<3",
+    "pytz>=2024.1",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "mcp>=2.3,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<9",
+    "pytest-asyncio>=0.23,<1",
+]
+
+[project.urls]
+Homepage = "https://github.com/ethanplusai/rflow"
+Issues = "https://github.com/ethanplusai/rflow/issues"
+Changelog = "https://github.com/ethanplusai/rflow/blob/main/CHANGELOG.md"
+
+[project.scripts]
+rflow = "rflow.cli:main"
+# The old name, kept for a while so existing installs keep working (harvey/).
+harvey = "harvey.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rflow*", "harvey*"]
+
+# The editable defaults an installed app seeds its home folder from
+# (rflow/home.py). They land in <prefix>/share/rflow.
+[tool.setuptools]
+data-files = {"share/rflow" = ["rflow.yaml", ".env.example"], "share/rflow/prompts" = ["prompts/*.md"], "share/rflow/skills" = ["skills/*.md"]}
+
+# The dashboard's HTML/CSS/JS are real files served from disk, and its fonts
+# are vendored so a local tool renders correctly with the network off.
+[tool.setuptools.package-data]
+rflow = ["web/*", "web/fonts/*"]
+
+[tool.ruff.lint.per-file-ignores]
+# Pytest needs imported fixtures under their original names; their use as
+# test parameters is otherwise reported as a redefinition.
+"tests/test_codex_platform.py" = ["F811"]
+"tests/test_communication_previews.py" = ["F811"]
+"tests/test_company_stop.py" = ["F811"]
+"tests/test_compliance_footer.py" = ["F811"]
+"tests/test_czech_outreach_security.py" = ["F811"]
+"tests/test_daily.py" = ["F811"]
+"tests/test_dashboard_conversations.py" = ["F811"]
+"tests/test_dashboard_opt_out.py" = ["F811"]
+"tests/test_dashboard_pipeline.py" = ["F811"]
+"tests/test_dashboard_trend.py" = ["F811"]
+"tests/test_dashboard_trulyinbox.py" = ["F811"]
+"tests/test_dashboard_usage_date.py" = ["F811"]
+"tests/test_do_not_contact.py" = ["F811"]
+"tests/test_followup_spacing.py" = ["F811"]
+"tests/test_hand_sent_guard.py" = ["F811"]
+"tests/test_inbox_routes.py" = ["F811"]
+"tests/test_knowledge_ingest.py" = ["F811"]
+"tests/test_legacy.py" = ["F811"]
+"tests/test_outbox_claim.py" = ["F811"]
+"tests/test_outreach_ramp_plan.py" = ["F811"]
+"tests/test_personalized.py" = ["F811"]
+"tests/test_pilot.py" = ["F811"]
+"tests/test_precleared_checkout.py" = ["F811"]
+"tests/test_precleared_hold.py" = ["F811"]
+"tests/test_prompt_injection.py" = ["F811"]
+"tests/test_prospecting.py" = ["F811"]
+"tests/test_reviewed_sending.py" = ["F811"]
+"tests/test_sales_workflow_e2e.py" = ["F811"]
+"tests/test_send_hooks.py" = ["F811"]
+"tests/test_sending_held.py" = ["F811"]
+"tests/test_sending_mode.py" = ["F811"]
+"tests/test_suppressions.py" = ["F811"]
+"tests/test_warmup.py" = ["F811"]
+"tests/test_writer_min_score.py" = ["F811"]
+"tests/test_writer_require_tip.py" = ["F811"]

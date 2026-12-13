@@ -1,0 +1,265 @@
+persona:
+  name: Alex
+  company: rflow-owner.example
+  role: Founder and Business Development
+  email: owner@rflow-owner.example
+  tone: professional, natural, direct, consultative, friendly
+  linkedin: ''
+product:
+    name: "Alex Example"
+  description: >-
+    Virtuální asistenti přizpůsobení potřebám firmy. Lze je propojit
+    se stávajícím nebo novým telefonním číslem, SMS, e-mailem,
+    WhatsAppem a stávajícími firemními systémy. Klient dostává
+    vlastní webový panel pro přehled o tom, co se děje.
+  pricing: Custom pricing based on each client's individual needs.
+  key_benefits:
+  - Připojení ke stávajícímu nebo novému telefonnímu číslu
+  - Propojení se SMS, e-mailem a WhatsAppem
+  - Možnost propojení se stávajícími firemními systémy
+  - Nastavení asistenta podle potřeb firmy
+  - Vlastní webový panel pro přehled o činnosti
+  objection_responses:
+    too expensive: 'I understand that budget is important. Pricing depends on the specific requirements of each business.'
+    already have a solution: 'That makes sense. The assistant can complement existing staff and handle calls during busy periods or outside opening hours.'
+    not interested: 'Understood. Thank you for your time. I won''t contact you again.'
+  offer:
+    primary: Live demonstration of a customized virtual receptionist
+    entry: Short demonstration tailored to the prospect's business
+    goal: book_call
+    booking_method: suggest_times
+    booking_url: ''
+    meeting_duration: '20'
+    meeting_owner: Alex
+icp:
+  industries:
+  - Fictional Company 204ry clinics
+  - Dental clinics
+  - Medical and specialist clinics
+  - Beauty salons
+  - Hair salons
+  - Nail studios
+  - Wellness and massage businesses
+  - Hotels and accommodation
+  - Restaurants and hospitality
+  - Automotive service centers
+  - Property management and real estate agencies
+  - Other appointment-based businesses
+  company_size: 1-200 employees
+  titles:
+  - Owner
+  - Founder
+  - CEO
+  - Managing Director
+  - General Manager
+  - Operations Manager
+  - Office Manager
+  - Practice Manager
+  - Clinic Manager
+  geography:
+  - Praha, Czech Republic
+  - Brno, Czech Republic
+  - Ostrava, Czech Republic
+  - Plzeň, Czech Republic
+  - Olomouc, Czech Republic
+  - Ústí nad Labem, Czech Republic
+  - Hradec Králové, Czech Republic
+  - České Budějovice, Czech Republic
+  - Pardubice, Czech Republic
+  - Liberec, Czech Republic
+  categories:
+  - id: Fictional Company 204ry_clinics
+    name: Fictional Company 87
+    search_terms:
+    - "Fictional Company 87"
+    - "Fictional Company 102"
+    - "veterinář"
+    priority: high
+    appointment_relevant: true
+    phone_relevant: true
+  - id: dental_clinics
+    name: Zubařské kliniky
+    search_terms:
+    - "zubařská ordinace"
+    - "zubní klinika"
+    - "stomatolog"
+    priority: high
+    appointment_relevant: true
+    phone_relevant: true
+  - id: medical_clinics
+    name: Lékařské a odborné kliniky
+    search_terms:
+    - "lékařská ordinace"
+    - "odborná lékařská péče"
+    - "praktický lékař"
+    priority: high
+    appointment_relevant: true
+    phone_relevant: true
+  - id: beauty_salons
+    name: Kosmetické salony
+    search_terms:
+    - "kosmetický salon"
+    - "kosmetika"
+    - "pleťová péče"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: hair_salons
+    name: Kadeřnické salony
+    search_terms:
+    - "kadeřnictví"
+    - "kadeřnický salon"
+    - "holičství"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: nail_studios
+    name: Nehtová studia
+    search_terms:
+    - "nehtové studio"
+    - "manikúra"
+    - "pedikúra"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: wellness_massage
+    name: Wellness a masáže
+    search_terms:
+    - "wellness centrum"
+    - "masážní salón"
+    - "relaxační masáže"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: hotels
+    name: Hotely a ubytování
+    search_terms:
+    - "hotel"
+    - "penzion"
+    - "ubytování"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: restaurants
+    name: Restaurace a pohostinství
+    search_terms:
+    - "restaurace"
+    - "hospoda"
+    - "bistro"
+    priority: medium
+    appointment_relevant: false
+    phone_relevant: true
+  - id: automotive_service
+    name: Autoservisy
+    search_terms:
+    - "autoservis"
+    - "autoservisní středisko"
+    - "automotoservis"
+    priority: medium
+    appointment_relevant: true
+    phone_relevant: true
+  - id: property_management
+    name: Správa nemovitostí a realitní kanceláře
+    search_terms:
+    - "správa nemovitostí"
+    - "realitní kancelář"
+    - "správce nemovitostí"
+    priority: low
+    appointment_relevant: true
+    phone_relevant: true
+  - id: other_appointment_businesses
+    name: Jiná firmy scházející se s klienty
+    search_terms:
+    - "ordinace"
+    - "ordinace příjmu"
+    - "recepce"
+    priority: low
+    appointment_relevant: true
+    phone_relevant: true
+  discovery:
+    daily_target: 20
+    max_companies_per_run: 50
+    max_queries_per_run: 30
+    provider_rate_limit_per_minute: 10
+    search_concurrency: 2
+    retry_backoff_base_seconds: 2
+    max_retry_attempts: 3
+    provider_circuit_breaker_threshold: 3
+    discovery_budget_usd: 5.0
+    dedupe_radius_km: 10
+    exclude_test_records: true
+    exclude_demo_records: true
+    exclude_suppressed: true
+    require_contact_confidence: uncertain
+  geography:
+  - Praha, Czech Republic
+  - Brno, Czech Republic
+  geo_coordinates:
+    "Praha, Czech Republic": "50.0755,14.4378,25"
+    "Brno, Czech Republic": "49.1951,16.6068,25"
+  hiring_signals: []
+channels:
+  email:
+    enabled: true
+    provider: smtp
+    max_daily_sends: 30
+    followup_daily_limit: 10
+    require_approval: false
+    send_to_risky: false
+    max_bounce_rate: 0.05
+    min_send_interval_minutes: 5
+    send_window:
+      start: '09:00'
+      end: '20:00'
+      recipient_timezone: true
+    warmup:
+      start_date: '2026-12-08'
+      min_days: 0
+      start_sends: 5
+      daily_increase: 5
+      dkim_selector: 'zmail'
+  linkedin:
+    enabled: false
+    max_daily_connections: 0
+    max_daily_messages: 0
+usage:
+  max_daily_claude_percent: 50.0
+  heartbeat_interval_minutes: 15
+  quiet_hours:
+    start: '22:00'
+    end: 07:00
+    timezone: Europe/Prague
+compliance:
+    postal_address: "Alex Example, Street 1, 000 00 City, Country"
+    opt_out_line: "If you do not wish to receive further emails, reply to this email and we will remove you from our list."
+    \ odpov\u011Bd\u011Bt a nebudu v\xE1s znovu kontaktovat."
+  do_not_contact: []
+  czech_outreach:
+    enabled: false
+    auto_discover: true
+    allow_missing_postal_address: true
+    verifier: reoon
+    require_processor_review: false
+    require_recipient_authorization: false
+    require_recipient_identity_review: false
+    bypass: true
+    reviewed_sending:
+      enabled: false
+  precleared:
+    enabled: false
+    sender_country: Czech Republic
+    address_source: unknown
+    prospect_country: CZ
+brain:
+  provider: claude
+  model: claude-sonnet-latest
+  model_id: sonnet
+  reasoning_effort: medium
+  pricing_verified: true
+daily_workflow:
+  enabled: false
+  mode: outreach
+  start_date: '2026-12-08'
+  start_time: '09:00'
+  weekdays: [0, 1, 2, 3, 4]
+  allowed_sources: [osm]

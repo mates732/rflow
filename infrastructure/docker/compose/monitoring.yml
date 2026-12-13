@@ -1,0 +1,45 @@
+# R FLOW - Monitoring (Netdata)
+# Usage: docker compose -f monitoring.yml up -d
+
+services:
+  netdata:
+    image: netdata/netdata:latest
+    container_name: rflow-netdata
+    restart: unless-stopped
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - apparmor:unconfined
+    volumes:
+      - netdata_config:/etc/netdata
+      - netdata_lib:/var/lib/netdata
+      - netdata_cache:/var/cache/netdata
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - NETDATA_CLAIM_TOKEN=
+      - DO_NOT_TRACK=1
+    ports:
+      - "127.0.0.1:19999:19999"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    networks:
+      - rflow-frontend
+
+volumes:
+  netdata_config:
+    name: rflow_netdata_config
+  netdata_lib:
+    name: rflow_netdata_lib
+  netdata_cache:
+    name: rflow_netdata_cache
+
+networks:
+  rflow-frontend:
+    name: rflow-frontend
+    external: true

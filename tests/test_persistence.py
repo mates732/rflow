@@ -1,0 +1,529 @@
+"""Tests for SQLite persistence across restarts."""
+
+import pytest
+import pytest_asyncio
+import tempfile
+import os
+
+from rflow.state import StateManager
+from rflow.models.company import Company
+from rflow.models.prospect import Prospect
+from rflow.signals import seed_signal_catalog
+
+
+@pytest_asyncio.fixture
+async def sqlite_state():
+    """Create a StateManager with a temp SQLite database."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = os.path.join(tmpdir, "test.db")
+        sm = StateManager(db_path)
+        await sm.init_db()
+        # Seed signal catalog for tests that need it
+        await seed_signal_catalog(sm)
+        for code in ["BUSINESS_CONTACT", "YC_BACKED", "FUNDING_ROUND", "ACCELERATOR"]:
+            await sm.set_signal_status(code, "confirmed")
+        yield sm, db_path
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_companies(sqlite_state):
+    """Test that companies persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company
+    company = Company(name="Acme Corp", domain="acme.com", industry="SaaS")
+    company_id = await sm.add_company(company)
+    assert company_id
+    
+    # Verify in first session
+    fetched = await sm.get_company_by_domain("acme.com")
+    assert fetched is not None
+    assert fetched.name == "Acme Corp"
+    assert fetched.domain == "acme.com"
+    assert fetched.industry == "SaaS"
+    
+    # Create new StateManager instance (simulates restart)
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify data persists
+    fetched2 = await sm2.get_company_by_domain("acme.com")
+    assert fetched2 is not None
+    assert fetched2.id == company_id
+    assert fetched2.name == "Acme Corp"
+    assert fetched2.domain == "acme.com"
+    assert fetched2.industry == "SaaS"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_prospects(sqlite_state):
+    """Test that prospects persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company first
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    
+    # Add prospect
+    prospect = Prospect(
+        first_name="Jane", last_name="Doe", email="jane@acme.com",
+        title="VP Sales", status="new", company_id=company_id
+    )
+    prospect_id = await sm.add_prospect(prospect)
+    assert prospect_id
+    
+    # Verify in first session
+    found = await sm.get_prospect_by_email("jane@acme.com")
+    assert found is not None
+    assert found.first_name == "Jane"
+    assert found.company_id == company_id
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    found2 = await sm2.get_prospect_by_email("jane@acme.com")
+    assert found2 is not None
+    assert found2.id == prospect_id
+    assert found2.first_name == "Jane"
+    assert found2.company_id == company_id
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_contacts_via_prospects(sqlite_state):
+    """Test that contacts created via prospects persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    
+    # Add prospect with email (creates contact automatically)
+    prospect = Prospect(
+        first_name="John", last_name="Smith", email="john@acme.com",
+        title="CEO", status="new", company_id=company_id
+    )
+    prospect_id = await sm.add_prospect(prospect)
+    assert prospect_id
+    
+    # Verify contact was created
+    contacts = await sm.get_contacts_for_company(company_id)
+    assert len(contacts) == 1
+    contact_id = contacts[0].contact_id
+    assert contacts[0].first_name == "John"
+    assert contacts[0].last_name == "Smith"
+    assert contacts[0].title == "CEO"
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    contacts2 = await sm2.get_contacts_for_company(company_id)
+    assert len(contacts2) == 1
+    assert contacts2[0].contact_id == contact_id
+    assert contacts2[0].first_name == "John"
+    assert contacts2[0].last_name == "Smith"
+    assert contacts2[0].title == "CEO"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_observations(sqlite_state):
+    """Test that observations persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    
+    # Add observation using a valid signal code
+    obs_id = await sm.add_observation(
+        signal_code="BUSINESS_CONTACT",
+        company_id=company_id,
+        collector="profile",
+        value_text='{"contact": "john@acme.com"}',
+        confidence=0.9,
+    )
+    assert obs_id
+    
+    # Verify in first session
+    obs = await sm.get_observations(company_id=company_id)
+    assert len(obs) == 1
+    assert obs[0]["signal_code"] == "BUSINESS_CONTACT"
+    assert obs[0]["value_text"] == '{"contact": "john@acme.com"}'
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    obs2 = await sm2.get_observations(company_id=company_id)
+    assert len(obs2) == 1
+    assert obs2[0]["id"] == obs_id
+    assert obs2[0]["signal_code"] == "BUSINESS_CONTACT"
+    assert obs2[0]["value_text"] == '{"contact": "john@acme.com"}'
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_verification_history(sqlite_state):
+    """Test that email verification history persists across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company and prospect
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    prospect = Prospect(first_name="Jane", last_name="Doe", email="jane@acme.com", company_id=company_id)
+    prospect_id = await sm.add_prospect(prospect)
+    
+    # Add verification history
+    await sm.save_email_verification_history(
+        id="verif_1",
+        company_id=company_id,
+        prospect_id=prospect_id,
+        email_original="Jane@Acme.com",
+        email_normalized="jane@acme.com",
+        discovery_source="pattern_guess",
+        verification_provider="reoon",
+        verification_state="provider_verified",
+        verification_result="verified",
+        confidence=0.95,
+        provider_response_json='{"status": "safe"}',
+        error_details="",
+        checked_at="2024-01-01T00:00:00Z",
+        expires_at="2025-01-01T00:00:00Z",
+    )
+    
+    # Verify in first session
+    import aiosqlite
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(
+            'SELECT * FROM email_verification_history WHERE email_normalized = ?',
+            ('jane@acme.com',)
+        ) as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row[5] == "pattern_guess"  # discovery_source
+            assert row[6] == "reoon"  # verification_provider
+            assert row[7] == "provider_verified"  # verification_state
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(
+            'SELECT * FROM email_verification_history WHERE email_normalized = ?',
+            ('jane@acme.com',)
+        ) as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row[0] == "verif_1"  # id
+            assert row[5] == "pattern_guess"
+            assert row[6] == "reoon"
+            assert row[7] == "provider_verified"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_authorizations(sqlite_state):
+    """Test that draft authorizations persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company and prospect
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    prospect = Prospect(first_name="Jane", last_name="Doe", email="jane@acme.com", company_id=company_id)
+    prospect_id = await sm.add_prospect(prospect)
+    
+    # Add contact via prospect (creates contact automatically)
+    prospect2 = Prospect(
+        first_name="John", last_name="Smith", email="john@acme.com",
+        title="CEO", status="new", company_id=company_id
+    )
+    await sm.add_prospect(prospect2)
+    
+    # Get the contact that was created
+    contacts = await sm.get_contacts_for_company(company_id)
+    contact_id = None
+    for c in contacts:
+        if c.first_name == "John" and c.last_name == "Smith":
+            contact_id = c.contact_id
+            break
+    assert contact_id is not None
+    
+    # Add authorization
+    from rflow.models.decision_maker import WriterAuthorizationLevel
+    from datetime import datetime, timedelta
+    
+    auth_id = await sm.grant_draft_authorization(
+        prospect_id=prospect_id,
+        company_id=company_id,
+        level=WriterAuthorizationLevel.DECISION_MAKER,
+        decision_maker_id=contact_id,
+        authorized_by="operator",
+        expires_at=datetime.now() + timedelta(days=30),
+    )
+    assert auth_id
+    
+    # Verify in first session
+    auths = await sm.get_draft_authorization(prospect_id)
+    assert len(auths) == 1
+    assert auths[0].level == WriterAuthorizationLevel.DECISION_MAKER
+    assert auths[0].decision_maker_id == contact_id
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    auths2 = await sm2.get_draft_authorization(prospect_id)
+    assert len(auths2) == 1
+    assert auths2[0].id == auth_id
+    assert auths2[0].level == WriterAuthorizationLevel.DECISION_MAKER
+    assert auths2[0].decision_maker_id == contact_id
+
+
+@pytest.mark.asyncio
+async def test_exploratory_authorization_stores_no_contact_as_null(sqlite_state):
+    sm, _ = sqlite_state
+    company_id = await sm.add_company(Company(name="Example", domain="example.com"))
+    prospect_id = await sm.add_prospect(
+        Prospect(first_name="Test", email="test@example.com", company_id=company_id)
+    )
+    from rflow.models.decision_maker import WriterAuthorizationLevel
+
+    auth_id = await sm.grant_draft_authorization(
+        prospect_id=prospect_id,
+        company_id=company_id,
+        level=WriterAuthorizationLevel.EXPLORATORY,
+    )
+
+    async with sm._connect() as db:
+        row = await (await db.execute(
+            "SELECT decision_maker_id FROM draft_authorizations WHERE id=?",
+            (auth_id,),
+        )).fetchone()
+        violations = await (await db.execute("PRAGMA foreign_key_check")).fetchall()
+    assert row[0] is None
+    assert violations == []
+
+
+@pytest.mark.asyncio
+async def test_draft_authorization_rejects_missing_decision_maker(sqlite_state):
+    sm, _ = sqlite_state
+    company_id = await sm.add_company(Company(name="Example", domain="example.com"))
+    prospect_id = await sm.add_prospect(
+        Prospect(first_name="Test", email="test@example.com", company_id=company_id)
+    )
+    from rflow.models.decision_maker import WriterAuthorizationLevel
+
+    with pytest.raises(ValueError, match="Decision-maker contact not found"):
+        await sm.grant_draft_authorization(
+            prospect_id=prospect_id,
+            company_id=company_id,
+            level=WriterAuthorizationLevel.DECISION_MAKER,
+            decision_maker_id="missing-contact",
+        )
+
+    async with sm._connect() as db:
+        count = (await (await db.execute(
+            "SELECT COUNT(*) FROM draft_authorizations WHERE prospect_id=?",
+            (prospect_id,),
+        )).fetchone())[0]
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_prospect_without_company_uses_null_foreign_key(sqlite_state):
+    sm, _ = sqlite_state
+    prospect = Prospect(first_name="Test", email="test@example.com")
+    prospect_id = await sm.add_prospect(prospect)
+
+    async with sm._connect() as db:
+        row = await (await db.execute(
+            "SELECT company_id FROM prospects WHERE id=?",
+            (prospect_id,),
+        )).fetchone()
+        violations = await (await db.execute("PRAGMA foreign_key_check")).fetchall()
+    assert row[0] is None
+    assert violations == []
+    assert (await sm.get_prospect(prospect_id)).company_id == ""
+
+
+@pytest.mark.asyncio
+async def test_prospect_rejects_unknown_company(sqlite_state):
+    sm, _ = sqlite_state
+    prospect = Prospect(
+        first_name="Test",
+        email="test@example.com",
+        company_id="missing-company",
+    )
+
+    with pytest.raises(ValueError, match="Prospect company not found"):
+        await sm.add_prospect(prospect)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_approved_knowledge(sqlite_state):
+    """Test that approved knowledge entries persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add approved knowledge entry
+    entry_id = await sm.save_knowledge_entry(
+        "", "Acme Service", "products_services",
+        "Acme provides cloud services.", source_ref="Website",
+    )
+    assert entry_id
+    
+    # Approve it
+    success = await sm.review_knowledge_entry(
+        entry_id, "approved", verification_status="operator_verified",
+        reviewed_by="Test Reviewer", note="Verified on website",
+    )
+    assert success
+    
+    # Verify in first session
+    entries = await sm.list_knowledge_entries(approved_only=True)
+    assert len(entries) == 1
+    assert entries[0]["title"] == "Acme Service"
+    assert entries[0]["review_status"] == "approved"
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    entries2 = await sm2.list_knowledge_entries(approved_only=True)
+    assert len(entries2) == 1
+    assert entries2[0]["id"] == entry_id
+    assert entries2[0]["title"] == "Acme Service"
+    assert entries2[0]["review_status"] == "approved"
+    assert entries2[0]["verification_status"] == "operator_verified"
+    assert entries2[0]["reviewed_by"] == "Test Reviewer"
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_prospect_scores(sqlite_state):
+    """Test that prospect scores persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company and prospect
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    prospect = Prospect(first_name="Jane", last_name="Doe", email="jane@acme.com", company_id=company_id)
+    prospect_id = await sm.add_prospect(prospect)
+    
+    # Add prospect score
+    await sm.save_prospect_scores(
+        prospect_id=prospect_id,
+        icp_fit=80,
+        contactability=70,
+        purchase_intent=60,
+        operational_fit=75,
+        evidence={"icp_fit": "matched industry and size"},
+    )
+    
+    # Verify in first session
+    scores = await sm.get_prospect_scores(prospect_id)
+    assert scores is not None
+    assert scores["total_score"] == 285  # 80+70+60+75
+    assert scores["icp_fit"] == 80
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify persists
+    scores2 = await sm2.get_prospect_scores(prospect_id)
+    assert scores2 is not None
+    assert scores2["total_score"] == 285
+    assert scores2["icp_fit"] == 80
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_relationships(sqlite_state):
+    """Test that relationships persist across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    
+    # Add prospect (creates contact and company_contact)
+    prospect = Prospect(
+        first_name="John", last_name="Smith", email="john@acme.com",
+        title="CEO", status="new", company_id=company_id
+    )
+    await sm.add_prospect(prospect)
+    
+    # Get the contact that was created
+    contacts = await sm.get_contacts_for_company(company_id)
+    contact_id = None
+    for c in contacts:
+        if c.first_name == "John" and c.last_name == "Smith":
+            contact_id = c.contact_id
+            break
+    assert contact_id is not None
+    
+    # Add decision-maker evidence directly via SQL (since no API method)
+    import aiosqlite
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """INSERT INTO decision_maker_evidence
+               (id, contact_id, source_type, source_url, source_excerpt, confidence, notes, retrieved_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("ev_1", contact_id, "website", "https://acme.com/team",
+             "John Smith - CEO", 0.9, "Found on team page",
+             "2024-01-01T00:00:00Z", "2024-01-01T00:00:00Z")
+        )
+        await db.commit()
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify contact persists
+    contacts2 = await sm2.get_contacts_for_company(company_id)
+    assert len(contacts2) == 1
+    assert contacts2[0].contact_id == contact_id
+    
+    # Verify evidence persists
+    evidence = await sm2.get_decision_maker_evidence(contact_id)
+    assert len(evidence) == 1
+    assert evidence[0].source_excerpt == "John Smith - CEO"
+    assert evidence[0].confidence == 0.9
+    
+    # Verify company_contact persists
+    async with aiosqlite.connect(db_path) as db:
+        async with db.execute(
+            "SELECT * FROM company_contacts WHERE company_id = ? AND contact_id = ?",
+            (company_id, contact_id)
+        ) as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row[2] == "CEO"  # role
+
+
+@pytest.mark.asyncio
+async def test_sqlite_persistence_timestamps(sqlite_state):
+    """Test that timestamps are preserved across SQLite restarts."""
+    sm, db_path = sqlite_state
+    
+    # Add company
+    company = Company(name="Acme Corp", domain="acme.com")
+    company_id = await sm.add_company(company)
+    
+    # Get created_at from first session
+    fetched = await sm.get_company_by_domain("acme.com")
+    original_created = fetched.created_at
+    original_updated = fetched.updated_at
+    
+    # Restart
+    sm2 = StateManager(db_path)
+    await sm2.init_db()
+    
+    # Verify timestamps preserved
+    fetched2 = await sm2.get_company_by_domain("acme.com")
+    assert fetched2.created_at == original_created
+    assert fetched2.updated_at == original_updated

@@ -1,0 +1,59 @@
+# R FLOW - Base Docker Compose (shared services)
+# Usage: docker compose -f base.yml -f dev.yml up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rflow-postgres
+    restart: unless-stopped
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - rflow-internal
+
+  redis:
+    image: redis:7-alpine
+    container_name: rflow-redis
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - rflow-internal
+
+volumes:
+  pg_data:
+    name: rflow_pg_data
+  redis_data:
+    name: rflow_redis_data
+
+networks:
+  rflow-internal:
+    name: rflow-internal
+    driver: bridge
+    # Note: internal: true is NOT set because it prevents port publishing.
+    # Security is enforced via 127.0.0.1 binding + UFW rules.
+    # For true network isolation, use a separate backend network.
+  rflow-frontend:
+    name: rflow-frontend
+    driver: bridge

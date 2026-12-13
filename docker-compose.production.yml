@@ -1,0 +1,106 @@
+services:
+  rflow-dashboard:
+    build:
+      context: .
+    image: ${RFLOW_IMAGE:?Set RFLOW_IMAGE to a unique release tag}
+    entrypoint: ["python", "/usr/local/bin/rflow-entrypoint.py"]
+    command: ["python", "-m", "rflow.cli", "dashboard"]
+    # Share the Linux host network so the reverse proxy can reach the
+    # dashboard's intentionally loopback-only listener.
+    network_mode: host
+    environment:
+      RFLOW_ENV: production
+      RFLOW_HOME: /app
+      RFLOW_SQLITE_PATH: ${RFLOW_SQLITE_PATH:-}
+    user: "1000:1000"
+    group_add:
+      - "${RFLOW_SECRET_GID:-2000}"
+    volumes:
+      - type: bind
+        source: /opt/rflow/data
+        target: /app/data
+        bind:
+          create_host_path: false
+      - claude-auth:/home/rflow/.claude
+      - type: bind
+        source: ${RFLOW_CONFIG_FILE:-/etc/rflow/rflow.yaml}
+        target: /app/rflow.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    secrets:
+      - rflow-env
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5555/healthz', timeout=5).read()"
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+  # The default topology runs the dashboard process only. Its FastAPI lifespan
+  # starts the follow-up scheduler and outreach sync task; the separate legacy
+  # `rflow run` heartbeat is not a Compose service.
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      RFLOW_DOMAIN: ${RFLOW_DOMAIN:?Set RFLOW_DOMAIN in the deployment env file}
+    network_mode: host
+    volumes:
+      - ./deploy/rflow/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      rflow-dashboard:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+volumes:
+  claude-auth:
+  caddy-data:
+  caddy-config:
+
+secrets:
+  rflow-env:
+    file: ${RFLOW_SECRET_ENV_FILE:-/etc/rflow/secrets/rflow.env}

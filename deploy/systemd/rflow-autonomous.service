@@ -1,0 +1,50 @@
+[Unit]
+Description=rFlow Autonomous Runtime
+Documentation=https://github.com/rflow-org/rflow
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=youruser
+Group=youruser
+WorkingDirectory=/opt/rflow
+Environment=RFLOW_ENV=production
+Environment=RFLOW_HOME=/opt/rflow
+Environment=RFLOW_SQLITE_PATH=/opt/rflow/data/rflow.db
+Environment=RFLOW_CONFIG_FILE=/opt/rflow/rflow.yaml
+Environment=PYTHONPATH=/opt/rflow
+Environment=PATH=/opt/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games
+ExecStart=/usr/bin/python3 -m rflow.cli autonomous --worker-id rflow-autonomous-1
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=60
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rflow-autonomous
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/rflow/data /opt/rflow/logs /opt/rflow
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+MemoryMax=2G
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

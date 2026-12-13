@@ -1,0 +1,14 @@
+# R FLOW - Development overrides
+# Usage: docker compose -f base.yml -f dev.yml up -d
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rflow_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-rflow}
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"

@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>R FLOW — Operator Review Center</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #f5f7fa; color: #1a1a1a; line-height: 1.5; }
+  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 16px 0 24px; border-bottom: 1px solid #e2e8f0; margin-bottom: 24px; }
+  h1 { font-size: 20px; font-weight: 700; color: #0f172a; }
+  .badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge--shadow { background: #fef3c7; color: #92400e; }
+  .badge--danger { background: #fee2e2; color: #991b1b; }
+  .badge--ok { background: #dcfce7; color: #166534; }
+  .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+  .card h2 { font-size: 16px; font-weight: 700; margin-bottom: 16px; color: #0f172a; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #f1f5f9; font-size: 13px; }
+  th { font-weight: 700; color: #475569; background: #f8fafc; position: sticky; top: 0; z-index: 1; }
+  tr:hover { background: #f8fafc; }
+  .status--pending_review { color: #92400e; }
+  .status--approved { color: #166534; }
+  .status--rejected { color: #991b1b; }
+  .status--sent { color: #1e40af; }
+  .status--failed { color: #991b1b; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border: 1px solid transparent; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; transition: all 0.15s; white-space: nowrap; }
+  .btn--primary { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .btn--primary:hover { background: #1d4ed8; }
+  .btn--secondary { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+  .btn--secondary:hover { background: #e2e8f0; }
+  .btn--danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn--danger:hover { background: #b91c1c; }
+  .btn--outline { background: transparent; color: #2563eb; border-color: #2563eb; }
+  .btn--outline:hover { background: #eff6ff; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  .hidden { display: none !important; }
+  .textarea { width: 100%; min-height: 200px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; padding: 12px; border: 1px solid #cbd5e1; border-radius: 6px; background: #f8fafc; resize: vertical; }
+  .input { width: 100%; padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; background: #fff; }
+  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  @media (max-width: 768px) { .form-row { grid-template-columns: 1fr; } }
+  .label { display: block; font-size: 12px; font-weight: 600; color: #475569; margin-bottom: 6px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: #64748b; word-break: break-all; }
+  .empty { text-align: center; padding: 40px; color: #64748b; }
+  .alert { padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; }
+  .alert--error { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+  .alert--info { background: #dbeafe; color: #1e40af; border: 1px solid #bfdbfe; }
+  .alert--success { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
+  .nav { display: flex; gap: 16px; margin-bottom: 20px; }
+  .nav a { padding: 8px 16px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; text-decoration: none; color: #475569; }
+  .nav a.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+  .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 768px) { .detail-grid { grid-template-columns: 1fr; } }
+  .field { margin-bottom: 16px; }
+  .field .label { margin-bottom: 6px; }
+  .field .value { white-space: pre-wrap; background: #f8fafc; padding: 12px; border-radius: 6px; border: 1px solid #e2e8f0; }
+  .revision-item { padding: 12px; border: 1px solid #e2e8f0; border-radius: 6px; margin-bottom: 8px; background: #f8fafc; }
+  .revision-item .meta { font-size: 11px; color: #64748b; margin-bottom: 6px; }
+  .revision-diff { font-family: ui-monospace, monospace; font-size: 12px; color: #334155; }
+  .revision-diff .removed { color: #dc2626; text-decoration: line-through; }
+  .revision-diff .added { color: #166534; }
+  .safety-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
+  .safety-item { padding: 16px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+  .safety-item .name { font-size: 12px; font-weight: 600; color: #475569; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+  .safety-item .value { font-size: 14px; font-weight: 700; }
+  .loading { opacity: 0.6; pointer-events: none; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #cbd5e1; border-top-color: #2563eb; border-radius: 50%; animation: spin 0.8s linear infinite; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>R FLOW — Operator Review Center</h1>
+      <span class="badge badge--shadow" id="safety-badge">Safety: loading...</span>
+    </div>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <span id="user-label" style="font-size:12px; color:#64748b;"></span>
+      <a href="/" class="btn btn--secondary" style="text-decoration:none;">Refresh</a>
+    </div>
+  </header>
+
+  <div id="alert-area"></div>
+
+  <nav class="nav">
+    <a href="#" class="active" onclick="showTab('list', event)">Outbox</a>
+    <a href="#" onclick="showTab('safety', event)">Safety</a>
+  </nav>
+
+  <!-- Outbox list -->
+  <section id="tab-list">
+    <div class="card">
+      <h2>Drafts awaiting review</h2>
+      <div style="margin-bottom:12px; display:flex; gap:8px; align-items:center;">
+        <input type="text" id="filter-status" class="input" style="width:200px;" placeholder="Filter by status...">
+        <button class="btn btn--primary" onclick="loadOutbox()">Reload</button>
+      </div>
+      <div class="table-wrap" id="outbox-table-wrap">
+        <table id="outbox-table">
+          <thead>
+            <tr>
+              <th style="width:60px;">ID</th>
+              <th>Prospect</th>
+              <th>To</th>
+              <th>Subject</th>
+              <th style="width:120px;">Status</th>
+              <th style="width:100px;">Delivery</th>
+              <th style="width:80px;">QG</th>
+              <th style="width:140px;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="outbox-tbody"></tbody>
+        </table>
+      </div>
+      <div id="outbox-empty" class="empty hidden">No drafts found.</div>
+    </div>
+  </section>
+
+  <!-- Outbox detail -->
+  <section id="tab-detail" class="hidden">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
+      <h2 id="detail-title">Draft Detail</h2>
+      <button class="btn btn--secondary" onclick="showTab('list')">← Back to list</button>
+    </div>
+
+    <div id="detail-error" class="alert alert--error hidden"></div>
+
+    <div class="detail-grid">
+      <div>
+        <div class="card">
+          <h2>Email</h2>
+          <div class="field">
+            <span class="label">To</span>
+            <div class="value mono" id="detail-to"></div>
+          </div>
+          <div class="field">
+            <span class="label">Subject</span>
+            <input type="text" id="edit-subject" class="input" placeholder="Subject">
+          </div>
+          <div class="field">
+            <span class="label">Body</span>
+            <textarea id="edit-body" class="textarea" placeholder="Email body..."></textarea>
+          </div>
+          <div class="btn-group" style="margin-top:12px;">
+            <button class="btn btn--primary" onclick="saveEdit()">Save changes</button>
+            <button class="btn btn--danger" onclick="rejectDraft()">Reject</button>
+            <button class="btn btn--outline" onclick="approveDraft()">Approve</button>
+            <button class="btn btn--secondary" onclick="prepareTestDelivery()">Prepare test delivery</button>
+          </div>
+          <div id="edit-result" style="margin-top:12px;"></div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>Prospect</h2>
+          <div class="field">
+            <span class="label">Company</span>
+            <div class="value" id="detail-company"></div>
+          </div>
+          <div class="field">
+            <span class="label">Contact</span>
+            <div class="value" id="detail-contact"></div>
+          </div>
+          <div class="field">
+            <span class="label">Email</span>
+            <div class="value mono" id="detail-prospect-email"></div>
+          </div>
+          <div class="field">
+            <span class="label">Title</span>
+            <div class="value" id="detail-title-field"></div>
+          </div>
+          <div class="field">
+            <span class="label">Commercial opportunity</span>
+            <div class="value" id="detail-opportunity"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Company signals</h2>
+          <div id="detail-signals" class="empty">No signals.</div>
+        </div>
+
+        <div class="card">
+          <h2>Quality Gate</h2>
+          <div class="field">
+            <span class="label">Decision</span>
+            <div class="value" id="detail-qg"></div>
+          </div>
+          <div class="field">
+            <span class="label">Content quality</span>
+            <div class="value" id="detail-cq"></div>
+          </div>
+          <div class="field">
+            <span class="label">Approved by</span>
+            <div class="value mono" id="detail-approved-by"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Revision history</h2>
+          <div id="detail-revisions" class="empty">No revisions.</div>
+        </div>
+
+        <div class="card">
+          <h2>Test delivery</h2>
+          <div id="detail-test-delivery" class="empty">No test delivery.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Safety status -->
+  <section id="tab-safety" class="hidden">
+    <div class="card">
+      <h2>Safety configuration</h2>
+      <div class="safety-grid" id="safety-grid"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const API = '/api';
+let currentItemId = null;
+let originalSubject = '';
+let originalBody = '';
+
+function el(id){ return document.getElementById(id); }
+function alertArea(msg, type='error'){
+  const a = el('alert-area');
+  a.innerHTML = `<div class="alert alert--${type}">${escapeHtml(msg)}</div>`;
+  setTimeout(()=>{ a.innerHTML=''; }, 5000);
+}
+function escapeHtml(t){ return String(t).replace(/[&<>"']/g, m=>({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[m])); }
+function statusClass(s){ return 'status--'+(s||'').replace(/\s+/g,'_'); }
+
+async function api(path, opts={}){
+  const headers = { 'Content-Type': 'application/json', ...opts.headers };
+  const res = await fetch(API + path, { credentials: 'include', headers, ...opts });
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.json()).message || res.statusText; } catch(e){ detail = res.statusText; }
+    throw new Error(detail);
+  }
+  const ct = res.headers.get('content-type')||'';
+  if (ct.includes('application/json')) return res.json();
+  return res.text();
+}
+
+function showTab(tab, ev){
+  document.querySelectorAll('section').forEach(s=>s.classList.add('hidden'));
+  document.querySelectorAll('.nav a').forEach(a=>a.classList.remove('active'));
+  el('tab-'+tab).classList.remove('hidden');
+  if (ev) ev.target.classList.add('active');
+  if (tab==='list') loadOutbox();
+  if (tab==='safety') loadSafety();
+}
+
+async function loadOutbox(){
+  el('outbox-tbody').innerHTML = '';
+  el('outbox-empty').classList.add('hidden');
+  try {
+    const data = await api('/outbox');
+    const items = data.items || data.outbox || [];
+    const filter = el('filter-status').value.toLowerCase();
+    const tbody = el('outbox-tbody');
+    let shown = 0;
+    for (const it of items) {
+      if (filter && (it.status||'').toLowerCase()!==filter && (it.delivery_state||'').toLowerCase()!==filter) continue;
+      shown++;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><code style="font-size:11px;">${escapeHtml(it.id||'').slice(-12)}</code></td>
+        <td><strong>${escapeHtml(it.prospect_company||it.company||'')}</strong><br><span class="mono">${escapeHtml(it.prospect_email||it.to_email||'')}</span></td>
+        <td><span class="mono">${escapeHtml(it.to_email||'')}</span></td>
+        <td><div class="mono" style="max-width:300px;">${escapeHtml(it.subject||'')}</div></td>
+        <td><span class="badge ${statusClass(it.status)}">${escapeHtml(it.status||'—')}</span></td>
+        <td><span class="badge ${statusClass(it.delivery_state)}">${escapeHtml(it.delivery_state||'—')}</span></td>
+        <td><span class="badge ${statusClass(it.qg_decision)}">${escapeHtml(it.qg_decision||'—')}</span></td>
+        <td><button class="btn btn--outline btn--sm" onclick="openDetail('${escapeHtml(it.id)}')">View</button></td>
+      `;
+      tbody.appendChild(tr);
+    }
+    if (shown===0) el('outbox-empty').classList.remove('hidden');
+  } catch(e){
+    alertArea('Failed to load outbox: '+e.message);
+  }
+}
+
+async function openDetail(itemId){
+  currentItemId = itemId;
+  showTab('detail');
+  el('detail-error').classList.add('hidden');
+  try {
+    const data = await api(`/outbox/${itemId}/detail`);
+    if (!data.success) throw new Error(data.message||'Detail failed');
+    const o = data.outbox;
+    const p = data.prospect||{};
+    const c = data.company||{};
+
+    el('detail-title').textContent = 'Draft — ' + escapeHtml(o.subject||'');
+    el('detail-to').textContent = o.to_email;
+    el('edit-subject').value = o.subject;
+    originalSubject = o.subject;
+    el('edit-body').value = o.body;
+    originalBody = o.body;
+    el('detail-company').textContent = c.name||p.company||'—';
+    el('detail-contact').textContent = (p.first_name||'')+(p.last_name?' '+p.last_name:'')||'—';
+    el('detail-prospect-email').textContent = p.email||'—';
+    el('detail-title-field').textContent = p.title||'—';
+    el('detail-opportunity').textContent = data.commercial_opportunity||'—';
+    el('detail-qg').textContent = o.qg_decision||'—';
+    el('detail-cq').textContent = o.cq_decision||'—';
+    el('detail-approved-by').textContent = o.approved_by||'—';
+
+    // Signals
+    const sigs = el('detail-signals');
+    const signals = data.signals||[];
+    if (signals.length){
+      sigs.innerHTML = signals.map(s=>`<div class="revision-item"><div class="meta">${escapeHtml(s.signal_type||'signal')} • ${escapeHtml(s.source||'')}</div><div class="value">${escapeHtml(s.content||s.text||JSON.stringify(s))}</div></div>`).join('');
+    } else {
+      sigs.innerHTML = '<div class="empty">No signals.</div>';
+    }
+
+    // Revisions
+    const revs = el('detail-revisions');
+    const revisions = data.revisions||[];
+    if (revisions.length){
+      revs.innerHTML = revisions.map(r=>`
+        <div class="revision-item">
+          <div class="meta">${escapeHtml(r.actor||'—')} • ${escapeHtml(r.reason||'—')} • ${escapeHtml(r.created_at||'')}</div>
+          <div class="revision-diff">
+            ${r.old_subject!==r.new_subject ? `<div><span class="removed">- ${escapeHtml(r.old_subject)}</span> <span class="added">+ ${escapeHtml(r.new_subject)}</span></div>` : ''}
+            ${r.old_body!==r.new_body ? `<div>Body changed (${String(r.old_body).length} → ${String(r.new_body).length} chars)</div>` : ''}
+          </div>
+        </div>
+      `).join('');
+    } else {
+      revs.innerHTML = '<div class="empty">No revisions.</div>';
+    }
+
+    // Test delivery
+    const td = el('detail-test-delivery');
+    const test = data.test_delivery;
+    if (test){
+      td.innerHTML = `
+        <div class="revision-item">
+          <div class="meta">Status: ${escapeHtml(test.status||'—')} • Recipient: ${escapeHtml(test.actual_smtp_recipient||'—')}</div>
+          <div class="value">${escapeHtml(test.idempotency_key||'')}</div>
+        </div>
+      `;
+    } else {
+      td.innerHTML = '<div class="empty">No test delivery.</div>';
+    }
+
+    // Show/hide approve based on status
+    const apr = el('detail-approved-by');
+    // handled by UI state below
+  } catch(e){
+    el('detail-error').classList.remove('hidden');
+    el('detail-error').textContent = 'Failed to load detail: '+e.message;
+  }
+}
+
+async function saveEdit(){
+  if (!currentItemId) return;
+  const subject = el('edit-subject').value;
+  const body = el('edit-body').value;
+  const res = el('edit-result');
+  res.innerHTML = '<span class="spinner"></span>Saving...';
+  try {
+    await api(`/outbox/${currentItemId}/edit`, {
+      method: 'POST',
+      body: JSON.stringify({ subject, body })
+    });
+    res.innerHTML = '<span style="color:#166534;">Saved. Approval invalidated — re-approval required.</span>';
+    setTimeout(()=>{ openDetail(currentItemId); }, 800);
+  } catch(e){
+    res.innerHTML = '<span style="color:#991b1b;">Save failed: '+e.message+'</span>';
+  }
+}
+
+async function approveDraft(){
+  if (!currentItemId) return;
+  if (!confirm('Approve this draft for sending?')) return;
+  try {
+    await api(`/outbox/${currentItemId}/approve`, { method: 'POST' });
+    alertArea('Draft approved.', 'success');
+    openDetail(currentItemId);
+  } catch(e){
+    alertArea('Approve failed: '+e.message);
+  }
+}
+
+async function rejectDraft(){
+  if (!currentItemId) return;
+  if (!confirm('Reject this draft?')) return;
+  try {
+    await api(`/outbox/${currentItemId}/reject`, { method: 'POST' });
+    alertArea('Draft rejected.', 'success');
+    openDetail(currentItemId);
+  } catch(e){
+    alertArea('Reject failed: '+e.message);
+  }
+}
+
+async function prepareTestDelivery(){
+  if (!currentItemId) return;
+  try {
+    const res = await api(`/outbox/${currentItemId}/test-delivery-prepare`, { method: 'POST' });
+    alertArea('Test delivery prepared: '+(res.test_delivery_id||'ok'), 'success');
+    openDetail(currentItemId);
+  } catch(e){
+    alertArea('Test delivery failed: '+e.message);
+  }
+}
+
+async function loadSafety(){
+  const grid = el('safety-grid');
+  grid.innerHTML = '<div style="text-align:center;color:#64748b;">Loading...</div>';
+  try {
+    const data = await api('/safety-status');
+    const items = [];
+    for (const [k,v] of Object.entries(data)){
+      items.push(`<div class="safety-item"><div class="name">${escapeHtml(k)}</div><div class="value">${typeof v==='object'?JSON.stringify(v):escapeHtml(String(v))}</div></div>`);
+    }
+    grid.innerHTML = items.join('');
+  } catch(e){
+    grid.innerHTML = '<div style="color:#991b1b;">Failed: '+e.message+'</div>';
+  }
+}
+
+// Init
+loadOutbox();
+</script>
+</body>
+</html>

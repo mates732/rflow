@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily encrypted off-host PostgreSQL backup for R FLOW
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=45m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
